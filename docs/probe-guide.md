@@ -72,6 +72,10 @@ Do this for **every game** you test, including Steam Cloud games, **before** you
    - for a game on the microSD card, the first two are under the card's `steamapps` folder instead
    - if you know the game saves somewhere else, copy that too
 
+   If you play the game again later in these tests, make a fresh copy before the next **Move aside**, in a new folder. Keep the older copy too.
+
+   If progress ever looks lost, don't copy anything back yourself. Contact us first.
+
 The report lists files changed since Steam installed the game, and the files that would be moved. Tell us if you know where the game keeps its saves.
 
 ### Check 2: can Play be stopped?
@@ -110,7 +114,7 @@ This is the check most likely to make Steam download things. Use a game you don'
 
 The probe refuses to move a game that already needs an update, so the update has to arrive **after** you move the files aside:
 
-1. Turn on **Update only on launch**, press **Move aside**, keep **Block launch** on.
+1. Copy the saves again if you have played since your last copy (check 6, step 4). Turn on **Update only on launch** and **Block launch**, then press **Move aside**.
 2. Make an update appear. Either wait for the developer to release one, or, if the game has versions under **Properties → Betas** (or **Game Versions & Betas**), switch to another one.
 3. Watch **Downloads** for a few minutes. Then press **Play** once and write down what happens.
 4. Save a report. In **Downloads**, pause the download for this game or let it finish: a file that appears at the exact moment you put back could be replaced. Then press **Put back**. If some files already exist, "Put back" keeps both copies and says so. **Don't delete anything.** Send us that message and the report.
