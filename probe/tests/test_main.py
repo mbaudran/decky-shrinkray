@@ -50,3 +50,40 @@ def test_move_put_back_and_report(steam, plugin):
 def test_refusals_come_back_as_messages(steam, plugin):
     result = asyncio.run(plugin.move_aside(999))
     assert "999" in result["error"]
+
+
+def test_refusals_say_whether_anything_could_be_aside(steam, plugin):
+    game = steam.add_game(10)
+    write(os.path.join(game, "f.bin"))
+
+    async def scenario():
+        unknown = await plugin.move_aside(999)
+        await plugin.move_aside(10)
+        return unknown, await plugin.move_aside(10)
+
+    unknown, again = asyncio.run(scenario())
+    assert unknown["moved_nothing"] is True
+    assert again["error"] and again["moved_nothing"] is False
+
+
+def test_an_unexpected_failure_does_not_claim_nothing_moved(steam, plugin, monkeypatch):
+    import probe_core
+
+    def broken(user_home, appid):
+        raise OSError("disk trouble")
+
+    monkeypatch.setattr(probe_core, "move_aside", broken)
+    result = asyncio.run(plugin.move_aside(10))
+    assert "disk trouble" in result["error"] and "moved_nothing" not in result
+
+
+def test_report_names_the_moved_files(steam, plugin):
+    game = steam.add_game(10)
+    write(os.path.join(game, "bigsave.bin"))
+
+    async def scenario():
+        await plugin.move_aside(10)
+        return await plugin.report(10)
+
+    report = asyncio.run(scenario())
+    assert '"moved_list"' in report and "bigsave.bin" in report

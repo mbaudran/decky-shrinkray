@@ -32,14 +32,16 @@ class FakeSteam:
         return os.path.join(library or self.root, "steamapps", "appmanifest_%d.acf" % appid)
 
     def add_game(self, appid, name="Sample Game", installdir="Sample Game", library=None,
-                 state_flags=4, last_updated=UPDATED):
+                 state_flags=4, last_updated=UPDATED, depots=None):
         library = library or self.root
         lines = ['"appid"\t\t"%d"' % appid, '"name"\t\t%s' % vdf_string(name),
                  '"StateFlags"\t\t"%s"' % state_flags, '"installdir"\t\t%s' % vdf_string(installdir),
                  '"SizeOnDisk"\t\t"12345"']
         if last_updated is not None:
             lines.append('"LastUpdated"\t\t"%d"' % last_updated)
-        lines.append('"InstalledDepots"\n\t{\n\t\t"1"\n\t\t{\n\t\t\t"name"\t\t"nested"\n\t\t}\n\t}')
+        entries = "".join('\n\t\t%s\n\t\t{\n\t\t\t"name"\t\t"nested"\n\t\t\t"manifest"\t\t%s\n\t\t}'
+                          % (vdf_string(depot), vdf_string(manifest)) for depot, manifest in (depots or {}).items())
+        lines.append('"InstalledDepots"\n\t{%s\n\t}' % entries)
         with open(self.manifest_path(appid, library), "w", encoding="utf-8") as f:
             f.write('"AppState"\n{\n\t' + "\n\t".join(lines) + "\n}\n")
         game = os.path.join(library, "steamapps", "common", installdir)

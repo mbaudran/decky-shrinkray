@@ -3,10 +3,10 @@ import { definePlugin } from "@decky/api";
 import { useEffect, useRef, useState } from "react";
 import { FaFlask } from "react-icons/fa";
 
-import { Game, getLog, getReport, moveAside, OperationResult, putBack, saveReport } from "./api";
+import { Game, getLog, getReport, OperationResult, saveReport } from "./api";
 import {
-  isBlocking, isUpdateOnLaunch, log, refreshGames, setBlocking, setUpdateOnLaunch, startListeners,
-  stopListeners, watchLog,
+  isBlocking, isUpdateOnLaunch, log, moveGame, refreshGames, remembered, restoreGame, setBlocking,
+  setUpdateOnLaunch, startListeners, stopListeners, watchLog,
 } from "./steam";
 
 const gigabytes = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
@@ -19,7 +19,7 @@ function describe(name: string, result: OperationResult): string {
     lines.push(`${name}: moved aside ${result.moved} files (${gigabytes(result.moved_bytes ?? 0)}).`);
   }
   if (result.restored === 0 && result.complete) {
-    lines.push(`${name}: nothing was moved aside.`);
+    lines.push(`${name}: no moved files were found, so nothing was put back.`);
   } else if (result.restored !== undefined) {
     lines.push(`${name}: put back ${result.restored} files.`);
     lines.push(result.complete ? "Everything is back." : "NOT everything is back. See below.");
@@ -47,14 +47,24 @@ let lastSelected = 0;
 function Content() {
   const [games, setGames] = useState<Game[]>([]);
   const [selected, setSelected] = useState(lastSelected);
-  const [onLaunch, setOnLaunch] = useState(false);
+  const [onLaunch, setOnLaunch] = useState<boolean | undefined>(undefined);
+  const [listState, setListState] = useState<"reading" | "read" | "failed">("reading");
+  const chosen = useRef(selected);
   const [blocking, setBlockingState] = useState(isBlocking());
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [lines, setLines] = useState<string[]>([]);
   const anchor = useRef<HTMLDivElement>(null);
 
-  const reload = () => refreshGames().then(setGames).catch((error) => setStatus(`Could not list games: ${error}`));
+  const reload = () => refreshGames()
+    .then((list) => {
+      setGames(list);
+      setListState("read");
+    })
+    .catch((error) => {
+      setListState("failed");
+      log(`Could not list games: ${error}`);
+    });
 
   useEffect(() => {
     const readLog = () => void getLog(12).then(setLines).catch(() => {});
@@ -65,14 +75,23 @@ function Content() {
 
   useEffect(() => {
     lastSelected = selected;
-    setOnLaunch(false);
-    let current = true;
-    if (selected) isUpdateOnLaunch(selected).then((on) => current && setOnLaunch(on));
-    return () => { current = false; };
+    chosen.current = selected;
+    setOnLaunch(undefined);
+    if (selected) isUpdateOnLaunch(selected).then((on) => chosen.current === selected && setOnLaunch(on));
   }, [selected]);
 
   const game = games.find((entry) => entry.appid === selected);
-  const movedGames = games.filter((entry) => entry.moved_files > 0);
+  // Everything the listing says is aside, plus everything remembered that it may not be showing.
+  const aside = new Map(Object.entries(remembered()).map(([id, name]) => [Number(id), name]));
+  games.filter((entry) => entry.moved_files > 0).forEach((entry) => aside.set(entry.appid, entry.name));
+  const movedGames = [...aside].map(([appid, name]) => {
+    const listed = listState === "read" ? games.find((entry) => entry.appid === appid) : undefined;
+    let note = "NOT VISIBLE right now. Is the microSD card in?";
+    if (listState !== "read") note = "The game list could not be read";
+    else if (listed?.moved_files) note = `${listed.moved_files} files are moved aside`;
+    else if (listed) note = "No moved files found. Press to clear it from this list.";
+    return { appid, name, note };
+  });
 
   const run = async (action: () => Promise<string>) => {
     setBusy(true);
@@ -88,18 +107,26 @@ function Content() {
 
   const move = (target: Game) => run(async () => {
     if (Number(Router.MainRunningApp?.appid) === target.appid) return "Close the game first.";
-    return describe(target.name, await moveAside(target.appid));
+    return describe(target.name, await moveGame(target.appid, target.name));
   });
-  const restore = (target: Game) => run(async () => describe(target.name, await putBack(target.appid)));
+  const restore = (appid: number, name: string) => run(async () => describe(name, await restoreGame(appid)));
 
   return (
     <div ref={anchor}>
       <PanelSection title="Moved aside now">
-        {movedGames.length === 0 && <PanelSectionRow><div>Nothing. All games are in place.</div></PanelSectionRow>}
+        {listState === "reading" && <PanelSectionRow><div>Reading games...</div></PanelSectionRow>}
+        {listState === "failed" && (
+          <PanelSectionRow>
+            <div style={wrap}>WARNING: the game list could not be read. Do not assume every game is in place.</div>
+          </PanelSectionRow>
+        )}
+        {listState === "read" && movedGames.length === 0 && (
+          <PanelSectionRow><div>Nothing. All games are in place.</div></PanelSectionRow>
+        )}
         {movedGames.map((entry) => (
           <PanelSectionRow key={entry.appid}>
-            <ButtonItem layout="below" disabled={busy} onClick={() => restore(entry)}
-              description={`${entry.moved_files} files are moved aside`}>
+            <ButtonItem layout="below" disabled={busy} onClick={() => restore(entry.appid, entry.name)}
+              description={entry.note}>
               Put back {entry.name}
             </ButtonItem>
           </PanelSectionRow>
@@ -127,17 +154,23 @@ function Content() {
           </ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>
-          <ButtonItem layout="below" disabled={busy || !game} onClick={() => game && restore(game)}>
+          <ButtonItem layout="below" disabled={busy || !game} onClick={() => game && restore(game.appid, game.name)}>
             Put back
           </ButtonItem>
         </PanelSectionRow>
         {status && <PanelSectionRow><div style={wrap}>{status}</div></PanelSectionRow>}
         <PanelSectionRow>
-          <ToggleField label="Update only on launch" description="For the chosen game. Off restores its old setting."
-            checked={onLaunch} disabled={busy || !game}
+          <ToggleField label="Update only on launch"
+            description={`Now: ${onLaunch === undefined ? "unknown" : onLaunch ? "on" : "off"}. Off restores the old setting.`}
+            checked={onLaunch === true} disabled={busy || !game}
             onChange={(on) => {
+              const appid = selected;
               setOnLaunch(on);
-              setUpdateOnLaunch(selected, on).then(setOnLaunch);
+              setUpdateOnLaunch(appid, on).then(({ state, note }) => {
+                if (chosen.current !== appid) return;
+                setOnLaunch(state);
+                setStatus(note);
+              });
             }} />
         </PanelSectionRow>
         <PanelSectionRow>

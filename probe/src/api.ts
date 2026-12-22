@@ -15,6 +15,8 @@ export interface OperationResult {
   moved_bytes?: number;
   restored?: number;
   complete?: boolean;
+  /** Set on a refused move: true if this attempt cannot have left files aside. */
+  moved_nothing?: boolean;
   conflicts?: string[];
   errors?: string[];
 }

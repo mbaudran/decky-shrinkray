@@ -1,9 +1,10 @@
 // Everything that talks to the Steam client. These calls are undocumented by Valve.
 import { toaster } from "@decky/api";
 
-import { addLog, Game, listGames } from "./api";
+import { addLog, Game, listGames, moveAside, OperationResult, putBack } from "./api";
 
 const BLOCK_KEY = "shrinkray-probe.block";
+const MOVED_KEY = "shrinkray-probe.moved";
 const PREVIOUS_KEY = "shrinkray-probe.update.";
 const UPDATE_ON_LAUNCH = 1;
 
@@ -11,7 +12,10 @@ type Handle = { unregister: () => void };
 
 const handles: Handle[] = [];
 const pending = new Set<Handle>();
-const moved = new Set<number>();
+// Stands in for localStorage if it throws.
+const memory = new Map<string, string | null>();
+/** Games the last listing showed, or null if the list could not be read. */
+let visible: Set<number> | null = null;
 const logWatchers = new Set<() => void>();
 const seen = new Map<string, string>();
 
@@ -30,17 +34,80 @@ export function watchLog(watcher: () => void): () => void {
   return () => void logWatchers.delete(watcher);
 }
 
+function load(key: string): string | null {
+  if (memory.has(key)) return memory.get(key) ?? null;
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function store(key: string, value: string | null): void {
+  memory.set(key, value);
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch (error) {
+    console.error("[ShrinkRay Probe] could not save", key, error);
+  }
+}
+
+// Games that may have files aside, by app id, with their names. "Block launch" uses this, so it is
+// kept across restarts and a game is never dropped just because a listing does not show it.
+export function remembered(): Record<string, string> {
+  try {
+    return JSON.parse(load(MOVED_KEY) ?? "{}") ?? {};
+  } catch {
+    return {};
+  }
+}
+
+const isRemembered = (appid: number) => String(appid) in remembered();
+
+const remember = (appid: number, name: string) =>
+  store(MOVED_KEY, JSON.stringify({ ...remembered(), [appid]: name }));
+
+function forget(appid: number): void {
+  const games = remembered();
+  delete games[String(appid)];
+  store(MOVED_KEY, JSON.stringify(games));
+}
+
 export async function refreshGames(): Promise<Game[]> {
-  const games = await listGames();
-  moved.clear();
-  games.filter((game) => game.moved_files > 0).forEach((game) => moved.add(game.appid));
+  let games: Game[];
+  try {
+    games = await listGames();
+  } catch (error) {
+    visible = null;
+    throw error;
+  }
+  visible = new Set(games.map((game) => game.appid));
+  games.filter((game) => game.moved_files > 0).forEach((game) => remember(game.appid, game.name));
   return games;
 }
 
-export const isBlocking = () => localStorage.getItem(BLOCK_KEY) === "1";
+export async function moveGame(appid: number, name: string): Promise<OperationResult> {
+  const before = isRemembered(appid);
+  // Remembered first: the move can be cut off halfway.
+  remember(appid, name);
+  const result = await moveAside(appid);
+  if (!before && (result.moved === 0 || result.moved_nothing)) forget(appid);
+  return result;
+}
+
+export async function restoreGame(appid: number): Promise<OperationResult> {
+  const result = await putBack(appid);
+  await refreshGames().catch(() => {});
+  // With the card out there is nothing to find, which also counts as "complete".
+  if (result.complete && !result.error && (result.restored || visible?.has(appid))) forget(appid);
+  return result;
+}
+
+export const isBlocking = () => load(BLOCK_KEY) === "1";
 
 export function setBlocking(on: boolean): void {
-  localStorage.setItem(BLOCK_KEY, on ? "1" : "0");
+  store(BLOCK_KEY, on ? "1" : "0");
   log(`Block launch turned ${on ? "on" : "off"}`);
 }
 
@@ -62,7 +129,7 @@ export function startListeners(): void {
   register("game action start", () =>
     SteamClient.Apps.RegisterForGameActionStart((actionId, appId, action, source) => {
       // Cancel first: logging is slower than the launch.
-      const block = isBlocking() && action === "LaunchApp" && moved.has(Number(appId));
+      const block = isBlocking() && action === "LaunchApp" && isRemembered(Number(appId));
       if (block) SteamClient.Apps.CancelGameAction(actionId);
       log(`GameActionStart id=${actionId} app=${appId} action=${action} source=${source}`);
       if (block) {
@@ -133,18 +200,43 @@ export function updateBehaviour(appid: number): Promise<number | undefined> {
   });
 }
 
-export const isUpdateOnLaunch = async (appid: number) => (await updateBehaviour(appid)) === UPDATE_ON_LAUNCH;
+/** undefined means Steam does not report the setting. */
+export async function isUpdateOnLaunch(appid: number): Promise<boolean | undefined> {
+  const value = await updateBehaviour(appid);
+  return value === undefined ? undefined : value === UPDATE_ON_LAUNCH;
+}
 
-/** Turning it off puts back the setting the game had before. */
-export async function setUpdateOnLaunch(appid: number, on: boolean): Promise<boolean> {
-  const before = await updateBehaviour(appid);
-  if (on && before !== undefined && before !== UPDATE_ON_LAUNCH) {
-    localStorage.setItem(PREVIOUS_KEY + appid, String(before));
+/** Turning it off puts back the setting the game had before, and only if that is known. */
+export async function setUpdateOnLaunch(appid: number, on: boolean): Promise<{ state?: boolean; note: string }> {
+  const byHand = "Check it in the game's Properties, under Updates.";
+  try {
+    const before = await updateBehaviour(appid);
+    const stored = load(PREVIOUS_KEY + appid);
+    if (on && before !== undefined && (before !== UPDATE_ON_LAUNCH || stored === null)) {
+      store(PREVIOUS_KEY + appid, String(before));
+    }
+    if (!on && stored === null) {
+      await log(`Update setting app=${appid} not changed: old value unknown`);
+      return {
+        state: before === undefined ? undefined : before === UPDATE_ON_LAUNCH,
+        note: `The old update setting is not known, so nothing was changed. ${byHand}`,
+      };
+    }
+    const wanted = on ? UPDATE_ON_LAUNCH : Number(stored);
+    SteamClient.Apps.SetAppAutoUpdateBehavior(appid, wanted);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const after = await updateBehaviour(appid);
+    await log(`Update setting app=${appid} before=${before} asked=${wanted} after=${after}`);
+    if (!on && after === wanted) store(PREVIOUS_KEY + appid, null);
+    let note = "";
+    if (after === undefined) note = `Steam does not report the update setting. ${byHand}`;
+    else if (after !== wanted) note = `Steam did not change the update setting. ${byHand}`;
+    else if (on && load(PREVIOUS_KEY + appid) === null) {
+      note = `The old update setting is not known, so the probe cannot restore it. ${byHand}`;
+    }
+    return { state: after === undefined ? undefined : after === UPDATE_ON_LAUNCH, note };
+  } catch (error) {
+    await log(`Update setting app=${appid} failed: ${error}`);
+    return { state: await isUpdateOnLaunch(appid), note: `Could not change the update setting: ${error}` };
   }
-  const wanted = on ? UPDATE_ON_LAUNCH : Number(localStorage.getItem(PREVIOUS_KEY + appid) ?? 0);
-  SteamClient.Apps.SetAppAutoUpdateBehavior(appid, wanted);
-  await new Promise((resolve) => setTimeout(resolve, 1000));
-  const after = await updateBehaviour(appid);
-  await log(`Update setting app=${appid} before=${before} asked=${wanted} after=${after}`);
-  return after === UPDATE_ON_LAUNCH;
 }

@@ -408,3 +408,105 @@ def test_environment_follows_a_game_moved_to_another_library_after_put_back(stea
     [report] = probe_core.environment(steam.home)["games"]
     assert report["library"] == library
     assert [f["path"] for f in report["newer_than_last_updated"]] == ["card.sav"]
+
+
+# --- report contents: moved and eligible files ---
+
+def paths(files):
+    return [f["path"] for f in files]
+
+
+def test_environment_lists_eligible_files_before_a_move(steam):
+    standard_game(steam)
+    [report] = probe_core.environment(steam.home, 10)["games"]
+    assert report["eligible_count"] == 3
+    assert report["moved_list"] == []
+    assert sorted(paths(report["eligible_list"])) == sorted(
+        ["game.exe", os.path.join("data", "pak0.bin"), os.path.join("data", "deep", "er", "pak1.bin")])
+    assert all(f["size"] == 2 * MB and f["mtime"] == UPDATED - 100 for f in report["eligible_list"])
+
+
+def test_environment_lists_moved_files(steam):
+    game = standard_game(steam)
+    write(os.path.join(game, "saves", "old.sav"), mtime=UPDATED - 50)
+    probe_core.move_aside(steam.home, 10)
+
+    [report] = probe_core.environment(steam.home)["games"]
+    assert report["moved_files"] == 4
+    assert {"path": os.path.join("saves", "old.sav"), "size": 2 * MB, "mtime": UPDATED - 50} in report["moved_list"]
+    assert len(report["moved_list"]) == 4
+    assert report["eligible_count"] == 0 and report["eligible_list"] == []
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_capped_file_lists_keep_likely_saves_then_the_newest(steam, monkeypatch, moved):
+    monkeypatch.setattr(probe_core, "MAX_LISTED", 7)
+    game = steam.add_game(10)
+    likely = [os.path.join("SaveGames", "a.bin"), "Profile1.bin", "slot_2.bin",
+              os.path.join("User", "b.bin"), "c.sav", "d.dat"]
+    for name in likely:
+        write(os.path.join(game, name), mtime=UPDATED - 1000)
+    write(os.path.join(game, "aaa_old.pak"), mtime=UPDATED - 500)
+    write(os.path.join(game, "zzz_new.pak"), mtime=UPDATED - 1)
+    if moved:
+        probe_core.move_aside(steam.home, 10)
+
+    [report] = probe_core.environment(steam.home, 10)["games"]
+    kind = "moved" if moved else "eligible"
+    assert report["moved_files" if moved else "eligible_count"] == 8
+    assert sorted(paths(report[kind + "_list"])) == sorted(likely + ["zzz_new.pak"])
+
+
+# --- report contents: Steam's own file lists ---
+
+def test_environment_reports_depot_manifests_for_the_chosen_game_only(steam, tmp_path):
+    library = steam.add_library(tmp_path / "sd")
+    steam.add_game(10, library=library, depots={"11": "1111", "12": "2222"})
+    for root, size in ((steam.root, 3), (library, 5)):
+        write(os.path.join(root, "depotcache", "11_1111.manifest"), size=size)
+    os.remove(os.path.join(steam.root, "depotcache", "11_1111.manifest"))
+    write(os.path.join(steam.root, "depotcache", "12_2222.manifest"), size=7)
+
+    [report] = probe_core.environment(steam.home, 10)["games"]
+    absent = {"exists": False, "size": None}
+    assert report["depots"] == [
+        {"depot": "11", "manifest": "1111", "steam_root": absent, "library": {"exists": True, "size": 5}},
+        {"depot": "12", "manifest": "2222", "steam_root": {"exists": True, "size": 7}, "library": absent},
+    ]
+    write(os.path.join(library, "steamapps", "common", "Sample Game", "f.bin"))
+    probe_core.move_aside(steam.home, 10)
+    assert probe_core.environment(steam.home)["games"][0]["depots"] == []
+
+
+def test_environment_ignores_odd_depot_values(steam):
+    steam.add_game(10, depots={"11": "../../x", "../y": "1"})
+    [report] = probe_core.environment(steam.home, 10)["games"]
+    assert [(d["depot"], d["manifest"]) for d in report["depots"]] == [("11", None)]
+    assert report["depots"][0]["steam_root"] == {"exists": False, "size": None}
+
+
+# --- record.json ---
+
+def test_record_keeps_readable_names(steam):
+    game = steam.add_game(10, name="Éric's Quête", installdir="Quête é")
+    write(os.path.join(game, "f.bin"))
+    probe_core.move_aside(steam.home, 10)
+
+    with open(os.path.join(aside(steam.root, 10), "record.json"), encoding="utf-8") as f:
+        text = f.read()
+    assert "Éric's Quête" in text and "Quête é" in text
+    assert probe_core.put_back(steam.home, 10)["restored"] == 1
+
+
+def test_a_name_that_is_not_utf8_survives_the_record(steam):
+    game = steam.add_game(10, name="bad")
+    write(os.path.join(game, "f.bin"))
+    with open(steam.manifest_path(10), "rb") as f:
+        data = f.read().replace(b'"bad"', b'"bad\xff"')
+    with open(steam.manifest_path(10), "wb") as f:
+        f.write(data)
+
+    assert probe_core.move_aside(steam.home, 10)["moved"] == 1
+    os.remove(steam.manifest_path(10))
+    json.dumps(probe_core.list_games(steam.home), ensure_ascii=False).encode("utf-8")
+    assert probe_core.put_back(steam.home, 10)["restored"] == 1

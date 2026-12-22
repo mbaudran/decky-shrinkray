@@ -57,6 +57,9 @@ def _operate(operation, appid):
         result = operation(decky.DECKY_USER_HOME, appid)
     except probe_core.ProbeError as error:
         result = {"error": str(error)}
+        if operation.__name__ == "move_aside":
+            # The panel may forget a game it remembered only if this is true.
+            result["moved_nothing"] = not isinstance(error, probe_core.AlreadyMoved)
     except Exception as error:
         decky.logger.exception("%s failed" % operation.__name__)
         result = {"error": "%s: %s" % (type(error).__name__, error)}

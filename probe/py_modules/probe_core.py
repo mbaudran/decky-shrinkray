@@ -18,11 +18,16 @@ MAX_LISTED = 200
 TOOL_NAME = re.compile(
     r"Proton (\d|Experimental|Hotfix|Next|EasyAntiCheat|BattlEye|Voice)|Steam ?Linux ?Runtime|Steamworks ")
 TOOL_FOLDER = re.compile(r"Proton (\d|- )|SteamLinuxRuntime|Steamworks Shared")
+LIKELY_SAVE = re.compile(r"save|profile|slot|user|\.sav|\.dat$", re.IGNORECASE)
 VDF_TOKEN = re.compile(r'"((?:\\.|[^"\\])*)"|([{}])')
 
 
 class ProbeError(Exception):
     """A refusal, with a reason that can be shown to the tester."""
+
+
+class AlreadyMoved(ProbeError):
+    """Refused because files of this game are aside already."""
 
 
 # --- reading Steam's files ---
@@ -60,8 +65,12 @@ def _read_vdf(path):
         return {}
 
 
+def _steam_root(user_home):
+    return os.path.join(user_home, ".local", "share", "Steam")
+
+
 def _libraries(user_home):
-    root = os.path.join(user_home, ".local", "share", "Steam")
+    root = _steam_root(user_home)
     paths = [root]
     folders = _read_vdf(os.path.join(root, "steamapps", "libraryfolders.vdf")).get("libraryfolders", {})
     for entry in folders.values():
@@ -105,6 +114,7 @@ def _manifests(user_home):
                 "library": library, "size": _number(state.get("sizeondisk")),
                 "state_flags": _number(state.get("stateflags")),
                 "last_updated": _number(state.get("lastupdated")),
+                "depots": state.get("installeddepots"),
             })
     return games
 
@@ -153,7 +163,8 @@ def _probed_appids(library):
 
 def _read_record(library, appid):
     try:
-        with open(os.path.join(_probe_dir(library, appid), "record.json"), encoding="utf-8") as f:
+        with open(os.path.join(_probe_dir(library, appid), "record.json"),
+                  encoding="utf-8", errors="surrogateescape") as f:
             record = json.load(f)
         return record if isinstance(record, dict) else None
     except (OSError, ValueError):
@@ -164,8 +175,9 @@ def _write_record(library, appid, record):
     folder = _probe_dir(library, appid)
     os.makedirs(folder, exist_ok=True)
     temporary = os.path.join(folder, "record.json.new")
-    with open(temporary, "w", encoding="utf-8") as f:
-        json.dump(record, f)
+    # surrogateescape writes a name that is not UTF-8 back as the bytes Steam had.
+    with open(temporary, "w", encoding="utf-8", errors="surrogateescape") as f:
+        json.dump(record, f, ensure_ascii=False)
         f.flush()
         os.fsync(f.fileno())
     os.replace(temporary, os.path.join(folder, "record.json"))
@@ -183,6 +195,23 @@ def _remove_empty_folders(top):
 def _text(value):
     """A string that can always be sent to the frontend, even for odd filenames."""
     return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _eligible(source, last_updated, errors=None):
+    """(relative path, lstat) of the files move_aside would move."""
+    found = []
+    newest_allowed = last_updated * 1_000_000_000
+    for relative in _entries(source, errors):
+        try:
+            info = os.lstat(os.path.join(source, relative))
+        except OSError as error:
+            if errors is not None:
+                errors.append(_text("%s: %s" % (relative, error.strerror)))
+            continue
+        if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size >= MIN_SIZE
+                and info.st_mtime_ns <= newest_allowed):
+            found.append((relative, info))
+    return found
 
 
 # --- operations ---
@@ -218,7 +247,7 @@ def move_aside(user_home, appid):
         raise ProbeError("Steam lists this game in more than one library, so it is left alone.")
     game = matches[0]
     if any(_moved_files(library, appid) for library in _libraries(user_home)):
-        raise ProbeError("Files of this game are already moved aside. Use Put back first.")
+        raise AlreadyMoved("Files of this game are already moved aside. Use Put back first.")
     if game["state_flags"] != FULLY_INSTALLED:
         raise ProbeError("The game is not fully installed and idle (StateFlags is %d, not 4). "
                          "Let Steam finish, then try again." % game["state_flags"])
@@ -230,17 +259,8 @@ def move_aside(user_home, appid):
         raise ProbeError("The install folder is missing.")
 
     errors = []
-    eligible = []
-    newest_allowed = game["last_updated"] * 1_000_000_000
-    for relative in _entries(source, errors):
-        try:
-            info = os.lstat(os.path.join(source, relative))
-        except OSError as error:
-            errors.append(_text("%s: %s" % (relative, error.strerror)))
-            continue
-        if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size >= MIN_SIZE
-                and info.st_mtime_ns <= newest_allowed):
-            eligible.append((relative, info.st_size))
+    eligible = [(relative, info.st_size)
+                for relative, info in _eligible(source, game["last_updated"], errors)]
 
     moved = moved_bytes = 0
     if eligible:
@@ -337,6 +357,51 @@ def _newer_files(top, limit_seconds, where):
     return found
 
 
+def _listed(files):
+    """At most MAX_LISTED files: likely saves first, then the newest."""
+    ranked = sorted(files, key=lambda item: (not LIKELY_SAVE.search(item[0]), -item[1].st_mtime_ns, item[0]))
+    return [{"path": _text(relative), "size": info.st_size, "mtime": int(info.st_mtime)}
+            for relative, info in ranked[:MAX_LISTED]]
+
+
+def _stats(top, relatives):
+    found = []
+    for relative in relatives:
+        try:
+            found.append((relative, os.lstat(os.path.join(top, relative))))
+        except OSError:
+            pass
+    return found
+
+
+def _file_size(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return {"exists": False, "size": None}
+    if not stat.S_ISREG(info.st_mode):
+        return {"exists": False, "size": None}
+    return {"exists": True, "size": info.st_size}
+
+
+def _depots(user_home, game):
+    """Whether Steam's own file lists for this game are on disk. They are not opened."""
+    depots = game["depots"] if isinstance(game["depots"], dict) else {}
+    found = []
+    for depot, details in depots.items():
+        if not depot.isdigit():
+            continue
+        manifest = details.get("manifest") if isinstance(details, dict) else None
+        if not (isinstance(manifest, str) and manifest.isdigit()):
+            manifest = None
+        entry = {"depot": depot, "manifest": manifest}
+        for key, base in (("steam_root", _steam_root(user_home)), ("library", game["library"])):
+            path = os.path.join(base, "depotcache", "%s_%s.manifest" % (depot, manifest))
+            entry[key] = _file_size(path) if manifest else {"exists": False, "size": None}
+        found.append(entry)
+    return found
+
+
 def environment(user_home, appid=0):
     """Facts for the test report. Covers games the probe has touched, plus `appid`."""
     appid = int(appid)
@@ -359,14 +424,22 @@ def environment(user_home, appid=0):
             library = now["library"]
         # While files are aside, compare with the time used to choose them.
         limit = _number(record.get("last_updated")) if record and moved else (now or record or {}).get("last_updated", 0)
+        files_top = os.path.join(_probe_dir(library, current), "files")
         newer = []
+        eligible = []
         try:
             installdir = record.get("installdir") if record and moved else (now or record)["installdir"]
             if limit:
                 newer = _newer_files(_game_dir(library, installdir), limit, "kept")
-                newer += _newer_files(os.path.join(_probe_dir(library, current), "files"), limit, "moved")
+                newer += _newer_files(files_top, limit, "moved")
         except (ProbeError, KeyError):
             pass
+        if now and not moved and now["last_updated"] > 0:
+            try:
+                source = _game_dir(now["library"], now["installdir"])
+                eligible = _eligible(source, now["last_updated"])
+            except ProbeError:
+                pass
         games.append({
             "appid": current,
             "name": _text(str((now or record).get("name", ""))),
@@ -375,6 +448,10 @@ def environment(user_home, appid=0):
             "last_updated_now": now["last_updated"] if now else None,
             "state_flags_now": now["state_flags"] if now else None,
             "moved_files": len(moved),
+            "moved_list": _listed(_stats(files_top, moved)),
+            "eligible_count": len(eligible),
+            "eligible_list": _listed(eligible),
+            "depots": _depots(user_home, now) if now and current == appid else [],
             "newer_than_last_updated_count": len(newer),
             "newer_than_last_updated": newer[:MAX_LISTED],
         })
