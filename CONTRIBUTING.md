@@ -10,7 +10,7 @@ Thanks for helping. ShrinkRay is at an early stage, so ideas and testing are as 
 
 ## Testing on a Steam Deck
 
-Read the [tester guide](https://github.com/mbaudran/decky-shrinkray/blob/probe-v0.1.0/docs/probe-guide.md) first. Only use games whose progress you wouldn't mind losing.
+Read the [tester guide](https://github.com/mbaudran/decky-shrinkray/blob/probe-v0.1.1/docs/probe-guide.md) first. Only use games whose progress you wouldn't mind losing.
 
 ## Code
 
