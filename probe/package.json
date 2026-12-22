@@ -1,6 +1,6 @@
 {
   "name": "shrinkray-probe",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Throwaway test: does Steam leave a game alone when its large files are moved aside?",
   "type": "module",
   "private": true,

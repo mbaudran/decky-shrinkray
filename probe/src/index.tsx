@@ -42,11 +42,19 @@ function copy(text: string, owner: Document): boolean {
   return copied;
 }
 
-let lastSelected = 0;
+// Steam replaces the whole panel while the game menu is open, so the choice can arrive from a panel
+// that is already gone. It is kept here, and whichever panel is showing now is told about it.
+let currentChoice = 0;
+const choiceWatchers = new Set<(appid: number) => void>();
+
+function choose(appid: number): void {
+  currentChoice = appid;
+  choiceWatchers.forEach((watcher) => watcher(appid));
+}
 
 function Content() {
   const [games, setGames] = useState<Game[]>([]);
-  const [selected, setSelected] = useState(lastSelected);
+  const [selected, setSelected] = useState(currentChoice);
   const [onLaunch, setOnLaunch] = useState<boolean | undefined>(undefined);
   const [listState, setListState] = useState<"reading" | "read" | "failed">("reading");
   const chosen = useRef(selected);
@@ -74,7 +82,13 @@ function Content() {
   }, []);
 
   useEffect(() => {
-    lastSelected = selected;
+    choiceWatchers.add(setSelected);
+    // In case the choice changed between drawing this panel and now.
+    setSelected(currentChoice);
+    return () => void choiceWatchers.delete(setSelected);
+  }, []);
+
+  useEffect(() => {
     chosen.current = selected;
     setOnLaunch(undefined);
     if (selected) isUpdateOnLaunch(selected).then((on) => chosen.current === selected && setOnLaunch(on));
@@ -146,7 +160,7 @@ function Content() {
               label: `${entry.moved_files ? "[MOVED] " : ""}${entry.name} (${gigabytes(entry.size)})`,
             }))}
             selectedOption={selected || null}
-            onChange={(option) => setSelected(option.data as number)} />
+            onChange={(option) => choose(option.data as number)} />
         </PanelSectionRow>
         <PanelSectionRow>
           <ButtonItem layout="below" disabled={busy || !game} onClick={() => game && move(game)}>

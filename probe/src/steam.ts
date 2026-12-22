@@ -117,6 +117,10 @@ function logChange(key: string, line: string): void {
   log(line);
 }
 
+/** Leaves out values that change all the time during a download, which would flood the log. */
+const withoutCounters = (key: string, value: unknown) =>
+  /bytes|time|progress|rate|speed|percent/i.test(key) ? undefined : value;
+
 function register(name: string, subscribe: () => Handle): void {
   try {
     handles.push(subscribe());
@@ -153,7 +157,9 @@ export function startListeners(): void {
   register("download items", () =>
     SteamClient.Downloads.RegisterForDownloadItems((downloading, items) => {
       logChange("downloading", `Downloading=${downloading}`);
-      items.forEach((item) => logChange(`item${item.appid}`,
+      // Some Steam versions send items in another shape. Log those as they come.
+      items.forEach((item, index) => logChange(`item${item?.appid ?? `#${index}`}`, item?.appid === undefined
+        ? `DownloadItem unknown shape: ${JSON.stringify(item, withoutCounters)?.slice(0, 600)}` :
         `DownloadItem app=${item.appid} active=${item.active} completed=${item.completed} paused=${item.paused}` +
         ` queue=${item.queue_index} result=${item.update_result} build=${item.buildid} target=${item.target_buildid}`));
     }));

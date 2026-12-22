@@ -24,7 +24,7 @@ ShrinkRay will compress games you aren't playing. Before building it, we need to
 
 You need [Decky Loader](https://decky.xyz) already installed.
 
-1. Copy `shrinkray-probe-v0.1.0.zip` to the Deck (for example, download it in Desktop Mode into `Downloads`). Don't unzip it. Go back to Gaming Mode.
+1. Copy `shrinkray-probe-v0.1.1.zip` to the Deck (for example, download it in Desktop Mode into `Downloads`). Don't unzip it. Go back to Gaming Mode.
 2. Press the **…** button, open the Decky tab (plug icon), then the gear.
 3. Under **General**, turn on **Developer mode**.
 4. Open the **Developer** page, choose **Install Plugin from ZIP File**, and pick the zip.
