@@ -1,0 +1,33 @@
+name: Bug report
+description: Something didn't work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**Don't attach test reports here.** They list your installed games, and this page is public."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to make it happen again
+  - type: input
+    id: version
+    attributes:
+      label: Plugin version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: deck
+    attributes:
+      label: Deck model and SteamOS version
+  - type: dropdown
+    id: storage
+    attributes:
+      label: Where is the game installed?
+      options: [Internal drive, microSD card, Not sure]

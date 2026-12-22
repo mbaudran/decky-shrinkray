@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="ShrinkRay logo: a ray gun shrinking a game cartridge">
+<defs><linearGradient id="body" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff9a5c"/><stop offset="1" stop-color="#f0384f"/></linearGradient><linearGradient id="beam" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#5dfbe0"/><stop offset="1" stop-color="#5dfbe0" stop-opacity=".25"/></linearGradient><clipPath id="c"><rect width="512" height="512" rx="112"/></clipPath></defs>
+<g clip-path="url(#c)"><rect width="512" height="512" fill="#1c1238"/><circle cx="150" cy="190" r="250" fill="#281a50"/>
+<g transform="rotate(24 256 256)">
+<path d="M276 138 L452 188 V266 L276 316Z" fill="url(#beam)" opacity=".38"/>
+<g fill="none" stroke="#5dfbe0" stroke-width="13" stroke-linecap="round"><path d="M318 165Q346 227 318 289"/><path d="M364 180Q386 227 364 274"/></g>
+<g stroke="#0d0820" stroke-width="13" stroke-linejoin="round">
+<path d="M96 268 L172 268 L150 398 Q147 412 133 412 L82 412 Q66 412 70 396Z" fill="#6a4be0"/>
+<path d="M172 284 H214 Q214 330 164 330" fill="none"/>
+<path d="M30 226 Q30 152 118 152 H214 L250 184 V270 L214 302 H118 Q30 302 30 226Z" fill="url(#body)"/>
+<path d="M92 152 L112 104 H156 L168 152Z" fill="#6a4be0"/>
+<rect x="246" y="168" width="24" height="118" rx="10" fill="#fff3d6"/><rect x="270" y="190" width="22" height="74" rx="9" fill="#5dfbe0"/>
+<circle cx="124" cy="226" r="37" fill="#1c1238"/></g>
+<circle cx="124" cy="226" r="19" fill="#5dfbe0"/><path d="M182 200H222M182 227H222M182 254H222" stroke="#0d0820" stroke-width="11" stroke-linecap="round"/>
+<path d="M58 206Q68 176 104 171" fill="none" stroke="#ffe1c2" stroke-width="10" stroke-linecap="round"/>
+</g>
+<g transform="translate(424 300) rotate(24) scale(1.12)" stroke="#0d0820" stroke-width="8" stroke-linejoin="round"><path d="M-32-38H20L32-26V38H-32Z" fill="#fff3d6"/><rect x="-19" y="-23" width="38" height="28" rx="3" fill="#f0384f"/><path d="M-14 38V22M0 38V22M14 38V22" stroke-width="6"/></g></g></svg>
