@@ -1,0 +1,159 @@
+# ShrinkRay Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** A Decky Loader plugin that compresses installed Steam games and restores them before play, without risking game files or progress.
+
+**Architecture:** A pure-Python engine (no Decky imports) does scanning, compressing, verifying, restoring and recovery. `main.py` wraps it in a job queue and Decky events. A TypeScript frontend adds the panel, method screen, game menu entry and launch interception. A throwaway probe plugin runs first, to prove Steam tolerates a game whose files are missing.
+
+**Tech Stack:** Python 3.10+ standard library, pytest, TypeScript, React, `@decky/ui`, `@decky/api`, pnpm 9, command-line `zstd`, `lz4`, `xz`.
+
+**Spec:** `docs/superpowers/specs/2026-12-22-game-compressor-design.md`
+
+## Global Constraints
+
+- Name: `ShrinkRay` in the UI, `decky-shrinkray` for the repo and `package.json`. Licence: BSD-3-Clause, with the plugin template's original licence kept at the bottom of `LICENSE`.
+- `plugin.json`: `"api_version": 1`, `"flags": []`. Never `root`.
+- Engine code imports only the standard library and never `decky`.
+- Only compress regular files that are at least 1 MB (1,048,576 bytes) **and** whose modification time is not later than the manifest's `LastUpdated`. If `LastUpdated` is missing or 0, refuse. Leave symlinks, files with more than one hard link, and all folders untouched.
+- Never delete an original until its compressed copy is flushed, decompressed, hash-checked and journaled.
+- Never overwrite an existing file on restore. Stop and ask.
+- Chunks are 512 MB of original data. Restores keep a 1 GB free-space margin.
+- Data lives in `<library>/steamapps/.shrinkray/<appid>/`.
+- The engine must survive `SIGKILL` at any moment.
+- UI words: "Compress", "Decompress", "Balanced (recommended)". Every estimate is shown with "~".
+
+## Review Focus
+
+1. **A game updates or changes between scan and deletion:** an original whose size or mtime changed is kept and the job stops. (Task 4)
+2. **microSD card removed mid-job or absent at startup:** the job shows as unavailable, and nothing is treated as lost or cleaned up. (Tasks 6, 8)
+3. **Drive fills up mid-job because of another download:** the job pauses with a clear message, and all data stays recoverable. (Tasks 4, 5)
+4. **Game or library paths with spaces, quotes, accents or leading dashes:** handled as ordinary names. (Tasks 2, 3)
+5. **Steam reinstalls files over a compressed game:** restore reports a conflict and leaves both copies. (Task 5)
+
+## Files
+
+| File | Responsibility |
+|---|---|
+| `probe/` | Throwaway test plugin. Deleted after Task 1's results are recorded. |
+| `py_modules/shrinkray_engine/methods.py` | Method table, tool lookup, compress/decompress streams |
+| `py_modules/shrinkray_engine/scan.py` | Steam manifest reading, choosing eligible files |
+| `py_modules/shrinkray_engine/store.py` | Manifest and journal on disk |
+| `py_modules/shrinkray_engine/pack.py` | Compressing |
+| `py_modules/shrinkray_engine/unpack.py` | Restoring |
+| `py_modules/shrinkray_engine/recover.py` | State after interruption, undo |
+| `py_modules/shrinkray_engine/estimate.py` | Sampling and estimates |
+| `py_modules/shrinkray_engine/restore_cli.py` | Standalone restore, copied beside archives |
+| `service.py`, `main.py` | Library list, job queue; Decky wrapper |
+| `src/index.tsx`, `src/api.ts`, `src/Panel.tsx`, `src/MethodModal.tsx` | UI |
+| `src/steam.ts`, `src/menuPatch.tsx` | Update setting, launch interception, menu entry |
+| `tests/` | pytest suite with a fake Steam library |
+
+---
+
+### Task 1: Probe plugin and Deck test (gate)
+
+**Files:** Create `probe/` from the Decky template, and `docs/probe-results.md`.
+
+**Produces:** a pass/fail answer for each check. Tasks 2–10 do not start until these are recorded.
+
+- [ ] **Step 1:** Backend methods in `probe/main.py`: `list_games() -> list[dict]` (appid, name, size, last_updated); `move_aside(appid: int) -> dict` renames eligible files (Global Constraints rule) into `.shrinkray-probe/<appid>/` in the same library; `put_back(appid: int) -> dict` reverses it and refuses to overwrite; `environment() -> dict` returns SteamOS version, `shutil.which` for `zstd`, `lz4`, `xz`, `python3`, and which moved or kept files were newer than `LastUpdated`. Only renames: nothing is compressed or deleted.
+- [ ] **Step 2:** pytest for `move_aside` then `put_back` on a fake library: the tree is identical afterwards, a 2 MB file newer than `LastUpdated` never moves, and a conflicting file is not overwritten.
+- [ ] **Step 3:** Panel: game picker, "Move aside", "Put back", "Update only on launch" toggle (`SteamClient.Apps.SetAppAutoUpdateBehavior(appid, 1)`), "Block launch" toggle (`RegisterForGameActionStart` then `CancelGameAction`), and a copyable log of game actions and download events with timestamps.
+- [ ] **Step 4:** Build the zip and check that its layout matches the template README.
+- [ ] **Step 5:** Write `docs/probe-guide.md` for the tester: back up saves first, install the zip, then run the spec's seven checks, with what to send back.
+- [ ] **Step 6:** Tester runs it. Record results in `docs/probe-results.md`.
+- [ ] **Step 7: Decision.** Steam leaves the game alone: continue. It doesn't: stop and bring the "appears uninstalled" fallback to the user. Tools missing: Task 2 also bundles static builds, with sources and checksums listed.
+
+### Task 2: Compression methods
+
+**Files:** Create `methods.py`, `tests/test_methods.py`, `pyproject.toml`.
+
+**Produces:** `Method(id: str, label: str, tool: str, level: int, ext: str)`; `METHODS: dict[str, Method]` with ids `fast` (lz4 1), `balanced` (zstd 3), `strong` (zstd 19), `maximum` (xz 6); `find_tool(name: str, bin_dir: Path | None) -> Path` raising `ToolMissing`; `compress(method, pieces: Iterable[bytes], dest: Path, bin_dir) -> int`; `decompress(method, src: Path, bin_dir) -> Iterator[bytes]`; both raise `ToolFailed`.
+
+- [ ] **Step 1: Failing tests:** for each method, 5 MB of mixed data round-trips exactly, including to a path named `-a "b" é.chunk`; a chunk with one byte flipped or truncated raises `ToolFailed` or yields different data; a missing tool raises `ToolMissing`.
+- [ ] **Step 2:** Implement with `subprocess` pipes, list arguments (no shell), all threads, `nice` 10, and `LD_LIBRARY_PATH` removed from the child environment, because Decky is a PyInstaller build. Drain stderr so a full pipe cannot deadlock.
+- [ ] **Step 3:** `pytest tests/test_methods.py -v` passes. Commit.
+
+### Task 3: Scanning
+
+**Files:** Create `scan.py`, `tests/conftest.py`, `tests/test_scan.py`.
+
+**Produces:** `Game(appid: int, name: str, library: Path, install_dir: Path, last_updated: int, size: int)`; `find_libraries(steam_root: Path) -> list[Path]`; `find_games(library: Path) -> list[Game]`; `FileEntry(path: str, size: int, mode: int, mtime_ns: int)`; `eligible_files(game: Game) -> list[FileEntry]` sorted by path, raising `UnknownUpdateTime`. Fixture `fake_game(files: dict[str, tuple[bytes, int]]) -> Game`.
+
+- [ ] **Step 1: Failing tests:** manifest with quoted names and accents parses; Proton, Steam Linux Runtime and Steamworks Shared are excluded; an `installdir` that escapes `steamapps/common` is rejected; 1,048,575 bytes excluded and 1,048,576 included; mtime of `LastUpdated` included and one second later excluded; symlinks and hard links excluded; `LastUpdated` 0 raises.
+- [ ] **Step 2:** Implement, with a small VDF reader for quoted key/value and nested blocks.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 4: Compressing
+
+**Files:** Create `store.py`, `pack.py`, `tests/test_pack.py`.
+
+**Consumes:** Tasks 2 and 3.
+
+**Produces:** `Store(game_dir: Path)` with `write_manifest`, `read_manifest`, `append(event: dict)` (one JSON line, then `fsync`), `events() -> list[dict]` (ignores a torn last line); manifest `{"version": 1, "appid", "name", "install_dir", "method", "files": [{"path", "size", "mode", "mtime_ns", "pieces": [{"chunk", "offset", "length", "sha256"}]}]}`, written atomically with all pieces planned and hashes stored in the journal's `verified` events; `pack(game, method, bin_dir, progress: Callable[[int, int], None], should_stop: Callable[[], bool], chunk_size=512*1024*1024) -> PackResult`; errors `SourceChanged`, `NoSpace`.
+
+Chunks hold the pieces' bytes back to back, so no tar is needed. Journal events in order: `started`, `verified {chunk, piece_hashes, compressed_size}`, `deleted {path}`, `done`.
+
+- [ ] **Step 1: Failing tests** with a 1 MB chunk size: after `pack`, eligible originals are gone and protected files are byte-identical; a 3.5 MB file spans several chunks and is deleted only after its last piece is `verified`; a decompressor returning wrong bytes leaves every original in place; a file modified after scanning raises `SourceChanged` and is kept; `ENOSPC` raises `NoSpace` with all data still present; `should_stop` stops at a chunk boundary; folders remain.
+- [ ] **Step 2:** Implement: write chunk to a temporary name, `fsync` file and folder, rename, decompress and compare hashes, journal `verified`, recheck size and mtime, delete, journal `deleted`.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 5: Restoring
+
+**Files:** Create `unpack.py`, `tests/test_unpack.py`.
+
+**Produces:** `space_needed(store: Store) -> int`, which is original minus compressed size, plus the larger of 512 MB and the compressed size of the largest file, plus 1 GB; `unpack(game, bin_dir, progress, should_stop) -> None`; errors `Conflict(paths: list[str])`, `Damaged(chunk: str)`, `NoSpace`.
+
+- [ ] **Step 1: Failing tests:** pack then unpack gives identical bytes, modes and mtimes for all four methods; a different file at a target path raises `Conflict`, and both copies survive; an identical file there is accepted; a damaged chunk raises `Damaged`, keeps every chunk, and names it; `ENOSPC` keeps every unrestored chunk; the `.shrinkray/<appid>` folder is gone after success.
+- [ ] **Step 2:** Implement: write to `<name>.shrinkray-part`, verify hashes, set mode and mtime, `fsync`, publish with `os.link` then unlink the part file so an existing file can't be replaced (fall back to an exists check and rename where links are unsupported), journal `restored {path}`, and delete a chunk only when every file using it is restored.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 6: Recovery and undo
+
+**Files:** Create `recover.py`, `tests/test_recover.py`.
+
+**Produces:** `State` enum `NONE, PACKING, PACKED, RESTORING, UNAVAILABLE`; `inspect(game_dir: Path) -> State`; `resume(game, bin_dir, progress, should_stop)`; `undo(game, bin_dir, progress, should_stop)`, which returns an interrupted compression to normal and an interrupted restore to compressed.
+
+- [ ] **Step 1: Failing tests:** run pack and unpack in a child process that sends itself `SIGKILL` before and after every journal append, rename and delete; after each kill, `resume` and `undo` both reach a correct end state with no byte lost. A torn journal line is tolerated. A missing library gives `UNAVAILABLE` and touches nothing.
+- [ ] **Step 2:** Implement by comparing the journal with what is on disk. Discard unverified chunks. Never delete an original without a `verified` event for all its pieces.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 7: Estimates and standalone restore
+
+**Files:** Create `estimate.py`, `restore_cli.py`, `tests/test_estimate.py`, `tests/test_restore_cli.py`.
+
+**Produces:** `Estimate(method: str, saved_bytes: int, compress_seconds: int, restore_seconds: int)`; `estimate(game, bin_dir, sample_bytes=256*1024*1024, slow_sample_bytes=32*1024*1024) -> list[Estimate]`; `worth_it(estimates, total) -> bool`, false when the best saving is under 5%; `install_restore_kit(store)`, called by `pack` before the first deletion, which writes `restore.sh`, the engine files, any bundled tools and `README.txt` into the archive folder.
+
+- [ ] **Step 1: Failing tests:** random data gives under 5% savings and `worth_it` false; repetitive data gives over 50%; protected files count as unsaved; a game smaller than the sample works; `restore.sh` restores a packed game in a clean environment with the plugin folder absent.
+- [ ] **Step 2:** Implement. Sample 4 MB blocks spread by file size, and take time as the slower of tool speed and measured drive speed.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 8: Backend service
+
+**Files:** Create `service.py`, `main.py`, `plugin.json`, `package.json`, `tests/test_service.py`.
+
+**Produces**, callable from the frontend: `list_games()`, `get_estimates(appid)`, `compress(appid, method)`, `decompress(appid)`, `cancel()`, `resume(appid)`, `undo(appid)`, `delete_archive(appid)`, `set_game_running(running: bool)`, `get_saved_update_mode(appid)`, `save_update_mode(appid, mode)`. Events: `job_progress {appid, kind, done, total, seconds_left, state}`, `job_finished {appid, kind, ok, message}`, `library_changed`.
+
+- [ ] **Step 1: Failing tests:** two requests run one after the other; a running game pauses the job at the next chunk and it continues after; cancel undoes; jobs are refused with a reason when the manifest's `StateFlags` is not 4 (fully installed); an interrupted job is listed as paused at startup and does not start by itself; an absent library is listed as unavailable; `delete_archive` is refused while the game is still installed; a game uninstalled in Steam is listed as a leftover.
+- [ ] **Step 2:** Implement with one worker thread. `_unload` signals stop and returns within 2 seconds.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 9: Interface and Steam integration
+
+**Files:** Create `src/*` as listed above.
+
+- [ ] **Step 1:** `api.ts` with typed `callable` wrappers matching Task 8 exactly.
+- [ ] **Step 2:** `MethodModal.tsx` as sketched in the spec, with a loading state, the "not worth it" warning and refusal reasons. `Panel.tsx` with the current job, paused jobs (Resume, Undo), compressed games, installed games by size, leftovers (Delete, with confirmation), total saved, and the warning about removing the plugin while games are compressed.
+- [ ] **Step 3:** `steam.ts`: before compressing, save the user's update mode and set "only on launch"; put it back after restoring. If a compressed game enters the download queue, remove it and notify. On `LaunchApp` for a compressed or busy game, cancel and show the Decompress dialog. Report running games to the backend.
+- [ ] **Step 4:** `menuPatch.tsx`: add "Compress…" or "Decompress…" before "Properties…", following the approach in SteamGridDB's plugin but written fresh, because its licence differs from ours. If the menu can't be found, log it and leave the panel working. Remove every patch and listener in `onDismount`.
+- [ ] **Step 5:** `pnpm exec tsc --noEmit` and `pnpm run build` pass. Commit.
+
+### Task 10: Package and test on the Deck
+
+**Files:** Create `README.md`, `LICENSE`, `.github/workflows/ci.yml`, `docs/deck-checklist.md`. Delete `probe/`.
+
+- [ ] **Step 1:** README: what it does, screenshots, manual install, how saves are protected, how to restore without the plugin, known risks, and that it was written with Claude.
+- [ ] **Step 2:** CI runs pytest, type check and build, and attaches the plugin zip to tagged releases.
+- [ ] **Step 3:** Deck checklist: full cycle on internal storage and microSD; force a power-off mid-compress and mid-restore; progress intact in one game with in-folder saves and one using Steam Cloud; launch interception; pause while playing; compare estimates with real times.
+- [ ] **Step 4:** Tester completes the checklist. Fix what fails. Only then tag `v0.1.0`, marked as a pre-release.
