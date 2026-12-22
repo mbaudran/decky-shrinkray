@@ -1,0 +1,11 @@
+{
+  "name": "ShrinkRay Probe",
+  "author": "mbaudran",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["test"],
+    "description": "Throwaway test plugin for ShrinkRay.",
+    "image": ""
+  }
+}
