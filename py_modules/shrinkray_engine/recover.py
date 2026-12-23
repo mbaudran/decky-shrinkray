@@ -35,7 +35,7 @@ from .store import (
     MANIFEST,
     TEMPORARY_NAME,
     Store,
-    full_disk_as_no_space,
+    only_engine_errors,
     store_dir,
 )
 from .unpack import unpack_locked
@@ -54,6 +54,7 @@ class State(Enum):
     UNAVAILABLE = "unavailable"  # the library is not there
 
 
+@only_engine_errors()
 def inspect(game_dir: Path) -> State:
     """The state of a game, given its store folder, as store_dir gives it.
 
@@ -75,7 +76,7 @@ def inspect(game_dir: Path) -> State:
         return state if store.has_library() else State.UNAVAILABLE
 
 
-@full_disk_as_no_space()
+@only_engine_errors()
 def resume(
     game: Game,
     bin_dir: Optional[Path],
@@ -108,7 +109,7 @@ def resume(
         return True
 
 
-@full_disk_as_no_space()
+@only_engine_errors()
 def undo(
     game: Game,
     bin_dir: Optional[Path],

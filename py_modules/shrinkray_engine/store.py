@@ -35,6 +35,7 @@ from .model import (
     BadStore,
     Busy,
     Damaged,
+    DriveError,
     EngineError,
     Game,
     LibraryMissing,
@@ -55,8 +56,23 @@ def full_disk_as_no_space():
         yield
     except OSError as error:
         if error.errno in (errno.ENOSPC, errno.EDQUOT):
-            raise NoSpace("not enough free space on the drive") from error
+            raise NoSpace() from error
         raise
+
+
+@contextmanager
+def only_engine_errors():
+    """Raise NoSpace or DriveError for what the drive refuses.
+
+    For the functions that callers of the engine use. Store.lock has already
+    turned the error into LibraryMissing if that is what it was. Mistakes in
+    the code, such as a TypeError, are not touched.
+    """
+    try:
+        with full_disk_as_no_space():
+            yield
+    except OSError as error:
+        raise DriveError(f"the drive refused something: {error}") from error
 
 
 @dataclass(frozen=True)

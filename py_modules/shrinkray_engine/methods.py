@@ -13,10 +13,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Iterator, Optional
 
-from .model import ToolFailed, ToolMissing
+from .model import EngineError, ToolFailed, ToolMissing
 
 BLOCK = 1 << 20
 STDERR_KEPT = 4096
+CANNOT_RUN = (126, 127)  # how nice says that a tool is not there or not runnable
 WAIT = 0.25  # seconds between two calls of on_wait
 
 # Variables that would change how a tool runs. LD_LIBRARY_PATH is set by
@@ -149,29 +150,35 @@ def _command(method: Method, bin_dir: Optional[Path], *options: str) -> list:
 def _running(tool: str, command: list, stdin):
     """Run a tool, and leave no process or open pipe behind.
 
-    Yields the process and a function that builds the ToolFailed to raise.
+    Yields the process and a function that builds the error to raise.
     """
     env = {
         name: value
         for name, value in os.environ.items()
         if name not in REMOVED_VARIABLES
     }
-    child = subprocess.Popen(
-        command,
-        stdin=stdin,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-    )
+    try:
+        child = subprocess.Popen(
+            command,
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    except (FileNotFoundError, PermissionError) as error:
+        raise ToolMissing(f"{tool} cannot be run: {error}") from error
     # stderr is read all along, so the tool can never block on a full pipe.
     messages = bytearray()
     reader = threading.Thread(target=_keep_tail, args=(child.stderr, messages))
     reader.start()
 
-    def failure() -> ToolFailed:
+    def failure() -> EngineError:
         reader.join()
         text = messages.decode(errors="replace").strip()
-        return ToolFailed(f"{tool} failed (exit {child.returncode}): {text}")
+        status = child.returncode
+        if status in CANNOT_RUN:
+            return ToolMissing(f"{tool} cannot be run: {text}")
+        return ToolFailed(f"{tool} failed (exit {status}): {text}", status)
 
     try:
         yield child, failure

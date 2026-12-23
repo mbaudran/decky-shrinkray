@@ -1,8 +1,9 @@
 """The data the engine's parts pass to each other, and the engine's errors."""
 
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Sequence
+from typing import Optional, Sequence
 
 
 @dataclass(frozen=True)
@@ -50,15 +51,64 @@ class ToolMissing(EngineError):
 
 
 class ToolFailed(EngineError):
-    """A compression tool stopped with an error."""
+    """A compression tool stopped with an error.
+
+    status is its exit status, below 0 if a signal killed it, or None.
+    """
+
+    def __init__(self, message: str, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def killed(self) -> bool:
+        """Whether something ended the tool, such as the system out of memory."""
+        return self.status is not None and self.status < 0
+
+
+class ChangeReason(Enum):
+    UPDATED = "updated"  # its size, time or kind is another
+    MISSING = "missing"
+    CAME_BACK = "came back"  # it was compressed and deleted, and is there again
+    CONTENT = "content differs"  # though size and time are the same
 
 
 class SourceChanged(EngineError):
     """A game file is no longer the one that was scanned. It was kept."""
 
+    MESSAGES = {
+        ChangeReason.UPDATED: "changed since it was scanned",
+        ChangeReason.MISSING: "is gone",
+        ChangeReason.CAME_BACK: "came back during the job",
+        ChangeReason.CONTENT: "is not the file that was compressed",
+    }
+
+    def __init__(self, path: str, reason: ChangeReason):
+        super().__init__(f"{path} {self.MESSAGES[reason]}")
+        self.path = path
+        self.reason = reason
+
 
 class NoSpace(EngineError):
-    """The drive is too full to go on. Nothing was lost."""
+    """The drive is too full to go on. Nothing was lost.
+
+    needed and free are bytes, or None if the drive filled up during the job.
+    """
+
+    def __init__(self, needed: Optional[int] = None, free: Optional[int] = None):
+        message = "not enough free space on the drive"
+        if needed is not None:
+            message += f": {needed} bytes must be free, but only {free} are"
+        super().__init__(message)
+        self.needed = needed
+        self.free = free
+
+
+class DriveError(EngineError):
+    """The drive refused something: read-only, a fault, or no permission.
+
+    The original OSError is its __cause__.
+    """
 
 
 class AlreadyPacked(EngineError):
@@ -90,6 +140,9 @@ class Damaged(EngineError):
 
     After a restore, chunks lists every damaged chunk it met, chunk is the
     first of them, and files lists what could not be given back.
+
+    __cause__ is the error behind it, or None if the data was simply wrong. If it
+    is a ToolFailed that says killed, the chunk may be fine: try again.
     """
 
     def __init__(self, chunk: str, chunks: Sequence = (), files: Sequence = ()):
@@ -111,4 +164,11 @@ class BadStore(EngineError):
 
 
 class UnsafePath(EngineError):
-    """A path is not plainly inside the game's own folder."""
+    """A path is not plainly inside the game's own folder.
+
+    path is the one of the game file it is about, if there is one.
+    """
+
+    def __init__(self, message: str, path: Optional[str] = None):
+        super().__init__(message)
+        self.path = path

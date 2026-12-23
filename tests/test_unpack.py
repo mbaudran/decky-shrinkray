@@ -42,6 +42,7 @@ from shrinkray_engine.model import (
     Busy,
     Conflict,
     Damaged,
+    DriveError,
     InstallFolderMissing,
     LibraryMissing,
     NoSpace,
@@ -464,7 +465,7 @@ def test_unreadable_original_that_was_never_packed(  # noqa: F811
     game, data = small
     target = game.install_dir / QUOTED
     target.chmod(0)
-    with pytest.raises(PermissionError):
+    with pytest.raises(DriveError):
         run(game, entries(game))
     synced = []
     monkeypatch.setattr(os, "sync", lambda: synced.append(1))
@@ -1579,7 +1580,7 @@ def test_other_errors_of_link_are_not_hidden(packed, monkeypatch):
         raise OSError(errno.EIO, "broken drive")
 
     monkeypatch.setattr(os, "link", broken)
-    with pytest.raises(OSError, match="broken drive"):
+    with pytest.raises(DriveError, match="broken drive"):
         restore(game)
     assert on_disk(game) == {}
 

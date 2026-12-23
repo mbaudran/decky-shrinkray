@@ -17,11 +17,12 @@ from contextlib import suppress
 from .manifest import chunk_pieces
 from .pack import CHUNK_SIZE
 from .paths import resolve_inside
-from .store import Store
+from .store import Store, only_engine_errors
 
 FREE_SPACE_MARGIN = 1 << 30
 
 
+@only_engine_errors()
 def space_needed(store: Store) -> int:
     """The free bytes a restore of this store needs, given what is left to do.
 

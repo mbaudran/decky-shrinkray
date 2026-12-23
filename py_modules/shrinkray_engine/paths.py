@@ -83,7 +83,9 @@ def resolve_inside(folder: Path, relative: str) -> Path:
         except FileNotFoundError:
             break
         if not stat.S_ISDIR(info.st_mode):
-            raise UnsafePath(f"{relative!r} passes through something not a folder")
+            raise UnsafePath(
+                f"{relative!r} passes through something not a folder", relative
+            )
     return Path(folder) / relative
 
 

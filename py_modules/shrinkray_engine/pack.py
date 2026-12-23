@@ -20,6 +20,7 @@ are there. Otherwise the job stops, and the chunk stays.
 """
 
 import hashlib
+import math
 import os
 import shutil
 import stat
@@ -34,6 +35,7 @@ from .model import (
     AlreadyPacked,
     BadInput,
     BadStore,
+    ChangeReason,
     Damaged,
     FileEntry,
     Game,
@@ -54,7 +56,7 @@ from .store import (
     MANIFEST,
     Store,
     check_missing_files,
-    full_disk_as_no_space,
+    only_engine_errors,
     store_dir,
 )
 
@@ -72,7 +74,7 @@ class PackResult:
     compressed_bytes: int
 
 
-@full_disk_as_no_space()
+@only_engine_errors()
 def pack(
     game: Game,
     files: list[FileEntry],
@@ -102,16 +104,17 @@ def pack(
         originals = _Originals(folder)
         for file in manifest["files"]:
             if originals.find(file) is None:
-                raise SourceChanged(f"{file['path']} is gone")
-        needed = max(chunk_size, expected_ratio * max(f.size for f in files))
+                raise SourceChanged(file["path"], ChangeReason.MISSING)
+        largest = max(file.size for file in files)
+        needed = max(chunk_size, math.ceil(expected_ratio * largest))
         free = shutil.disk_usage(store.path.parent).free
         if free < needed:
-            raise NoSpace(f"{needed:.0f} bytes must be free, but only {free} are")
+            raise NoSpace(needed, free)
         store.write_manifest(manifest)
         return _Packer(store, game, bin_dir, progress, should_stop).run()
 
 
-@full_disk_as_no_space()
+@only_engine_errors()
 def continue_pack(
     game: Game,
     bin_dir: Optional[Path],
@@ -299,7 +302,7 @@ class _Packer:
                 raise Damaged(chunk)
         for file in self.manifest["files"]:
             if self.originals.find(file) is not None:
-                raise SourceChanged(f"{file['path']} came back during the job")
+                raise SourceChanged(file["path"], ChangeReason.CAME_BACK)
 
     def _show(self, done: int) -> None:
         """Tell the progress. It stands still while something is done again."""
@@ -447,7 +450,7 @@ class _Packer:
         for piece, new_hash, old_hash in zip(self.chunks[chunk], hashes, old):
             if new_hash != old_hash:
                 path = piece.file["path"]
-                raise SourceChanged(f"{path} is not the file that was compressed")
+                raise SourceChanged(path, ChangeReason.CONTENT)
 
     def _read_pieces(self, pieces: list, hashes: list, done: int) -> Iterator[bytes]:
         """Yield the pieces' bytes back to back, adding each one's hash to hashes."""
@@ -472,10 +475,13 @@ class _Packer:
         if found is None:
             return
         if any(piece["chunk"] not in self.checked for piece in file["pieces"]):
-            raise SourceChanged(f"{file['path']} came back during the job")
+            raise SourceChanged(file["path"], ChangeReason.CAME_BACK)
         self._check_good_pieces(file)
-        if self.originals.find(file) != found:
-            raise SourceChanged(f"{file['path']} changed during the job")
+        now = self.originals.find(file)
+        if now is None:
+            raise SourceChanged(file["path"], ChangeReason.MISSING)
+        if now != found:
+            raise SourceChanged(file["path"], ChangeReason.UPDATED)
         os.unlink(resolve_inside(self.folder, file["path"]))
 
 
@@ -502,7 +508,7 @@ class _Originals:
         except FileNotFoundError:
             return None
         if not is_original(info, file):
-            raise SourceChanged(f"{file['path']} changed since it was scanned")
+            raise SourceChanged(file["path"], ChangeReason.UPDATED)
         return identity(info)
 
     def read(self, piece: Piece) -> Iterator[bytes]:
@@ -510,16 +516,20 @@ class _Originals:
         path = piece.file["path"]
         found = self.find(piece.file)
         if found is None:
-            raise SourceChanged(f"{path} is gone")
+            raise SourceChanged(path, ChangeReason.MISSING)
         left = piece.length
-        with open(resolve_inside(self.folder, path), "rb") as source:
+        try:
+            source = open(resolve_inside(self.folder, path), "rb")
+        except FileNotFoundError as error:
+            raise SourceChanged(path, ChangeReason.MISSING) from error
+        with source:
             if identity(os.fstat(source.fileno())) != found:
-                raise SourceChanged(f"{path} was replaced while it was opened")
+                raise SourceChanged(path, ChangeReason.UPDATED)
             source.seek(piece.file_offset)
             while left:
                 block = source.read(min(left, BLOCK))
                 if not block:
-                    raise SourceChanged(f"{path} became shorter")
+                    raise SourceChanged(path, ChangeReason.UPDATED)
                 left -= len(block)
                 yield block
         self.seen[path, piece.file_offset] = found
@@ -527,8 +537,11 @@ class _Originals:
     def check_unchanged(self, piece: Piece) -> None:
         """Raise SourceChanged if the file was touched since the piece was read."""
         path = piece.file["path"]
-        if self.find(piece.file) != self.seen[path, piece.file_offset]:
-            raise SourceChanged(f"{path} changed while it was read")
+        now = self.find(piece.file)
+        if now is None:
+            raise SourceChanged(path, ChangeReason.MISSING)
+        if now != self.seen[path, piece.file_offset]:
+            raise SourceChanged(path, ChangeReason.UPDATED)
 
     def was_read(self, piece: Piece) -> bool:
         """Whether this run read the piece from the file as it is now."""
@@ -546,7 +559,7 @@ class _Originals:
             on_read(len(block))
         self.check_unchanged(piece)
         if digest.hexdigest() != sha256:
-            raise SourceChanged(f"{path} is not the file that was compressed")
+            raise SourceChanged(path, ChangeReason.CONTENT)
 
 
 def _forget_cached(path: Path) -> None:

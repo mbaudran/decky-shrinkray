@@ -42,6 +42,7 @@ from .control import OnKept, Progress, ShouldStop, StopCheck, Stopped
 from .manifest import Piece, chunk_pieces, file_places
 from .methods import BLOCK, METHODS, find_tool
 from .model import (
+    ChangeReason,
     Conflict,
     Damaged,
     Game,
@@ -66,7 +67,7 @@ from .space import (
     turning_back_order,
     turns_back_a_pack,
 )
-from .store import Store, full_disk_as_no_space, store_dir
+from .store import Store, only_engine_errors, store_dir
 
 LINKS_UNSUPPORTED = (
     errno.EPERM,
@@ -77,7 +78,7 @@ LINKS_UNSUPPORTED = (
 )
 
 
-@full_disk_as_no_space()
+@only_engine_errors()
 def unpack(
     game: Game,
     bin_dir: Optional[Path],
@@ -160,6 +161,7 @@ class _Unpacker:
         self.touched = []  # those of them with another mtime, or another link
         self.kept = []  # other files, whose originals can't be given back
         self.bad = set()  # chunks known to be missing or damaged
+        self.causes = {}  # damaged chunk -> the error behind it, or None
         self.lost = set()  # paths of missing files that can't be given back
         self.back = {}  # path -> identity of a file that is safely in place
         self.parts = {}  # path -> _Part
@@ -175,7 +177,7 @@ class _Unpacker:
         try:
             self.flushed |= flush_folders(self.folder, self.manifest)
         except UnsafePath as error:
-            raise SourceChanged("a folder was replaced during the job") from error
+            raise SourceChanged(error.path, ChangeReason.UPDATED) from error
         # A pack refuses files with another mtime. So these don't wait for the
         # turn of their chunk, nor for a stop: after this, the job can be undone.
         for file in self.touched:
@@ -226,7 +228,7 @@ class _Unpacker:
             needed = space_for(self.manifest, to_restore, lost, self.verified)
         free = shutil.disk_usage(self.store.path).free
         if free < needed:
-            raise NoSpace(f"{needed} bytes must be free, but only {free} are")
+            raise NoSpace(needed, free)
 
     def _find_files(self) -> list:
         """Judge the files that are there, and return those that are not.
@@ -311,7 +313,7 @@ class _Unpacker:
     ) -> bool:
         """Whether a file has the original's bytes, as far as they are known."""
         try:
-            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = _open_there(target, file["path"])
         except PermissionError:
             return False
         with open(fd, "rb") as source:
@@ -377,8 +379,9 @@ class _Unpacker:
             return
         try:
             self._read(chunk)
-        except Damaged:
+        except Damaged as error:
             self.bad.add(chunk)
+            self.causes[chunk] = error.__cause__
             for piece in self.chunks[chunk]:
                 path = piece.file["path"]
                 if path not in self.back:
@@ -401,7 +404,10 @@ class _Unpacker:
             if file["path"] not in self.back
         ]
         chunks = chunks or waiting
-        return Damaged(chunks[0], chunks, files)
+        damaged = Damaged(chunks[0], chunks, files)
+        causes = [self.causes[chunk] for chunk in chunks if self.causes.get(chunk)]
+        damaged.__cause__ = causes[0] if causes else None
+        return damaged
 
     def _keep(self, file: dict) -> None:
         """Leave a file as it is, and let go of what is left of its original."""
@@ -415,20 +421,16 @@ class _Unpacker:
         path = file["path"]
         target = self._target(file)
         try:
-            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = _open_there(target, path)
         except PermissionError:
             # Nobody may read it, but it is the original by size and mtime.
             os.sync()
             self.back[path] = self.found[path]
-        except OSError as error:
-            if error.errno not in (errno.ENOENT, errno.ELOOP):
-                raise
-            raise SourceChanged(f"{path} changed during the job") from error
         else:
             try:
                 info = os.fstat(fd)
                 if identity(info) != self.found[path]:
-                    raise SourceChanged(f"{path} changed during the job")
+                    raise SourceChanged(path, ChangeReason.UPDATED)
                 # Its content first. With the original's mtime it is trusted
                 # without looking, so a power cut must not find it hollow.
                 os.fsync(fd)
@@ -525,9 +527,9 @@ class _Unpacker:
             try:
                 now = identity(os.lstat(self._target(file)))
             except FileNotFoundError:
-                now = None
+                raise SourceChanged(file["path"], ChangeReason.MISSING) from None
             if now != self.back[file["path"]]:
-                raise SourceChanged(f"{file['path']} changed during the job")
+                raise SourceChanged(file["path"], ChangeReason.UPDATED)
         if chunk in self.verified:
             self.store.append({"event": "dropped", "chunk": chunk})
             del self.verified[chunk]
@@ -536,6 +538,18 @@ class _Unpacker:
         except FileNotFoundError:
             pass  # never made, or deleted by a run that was interrupted
         return True
+
+
+def _open_there(target: Path, path: str) -> int:
+    """Open a file that was there a moment ago."""
+    try:
+        return os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError as error:
+        raise SourceChanged(path, ChangeReason.MISSING) from error
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+        raise SourceChanged(path, ChangeReason.UPDATED) from error
 
 
 def _write(fd: int, block, offset: int) -> None:
