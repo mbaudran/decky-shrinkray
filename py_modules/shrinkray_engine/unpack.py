@@ -42,9 +42,7 @@ from .methods import BLOCK, METHODS, find_tool
 from .model import (
     Conflict,
     Damaged,
-    EngineError,
     Game,
-    LibraryMissing,
     NoSpace,
     SourceChanged,
     UnsafePath,
@@ -98,19 +96,13 @@ def unpack(
     """
     store = Store(store_dir(game))
     with store.lock():
+        unpacker = _Unpacker(store, game, bin_dir, progress, should_stop)
         try:
-            unpacker = _Unpacker(store, game, bin_dir, progress, should_stop)
-            try:
-                unpacker.run(on_kept)
-            except _Stopped:
-                return False
-            finally:
-                unpacker.discard_parts()
-        except (EngineError, OSError) as error:
-            # Without its card, everything looks missing or damaged.
-            if not os.path.isdir(store.path.parent.parent):
-                raise LibraryMissing("the Steam library is gone") from error
-            raise
+            unpacker.run(on_kept)
+        except _Stopped:
+            return False
+        finally:
+            unpacker.discard_parts()
         return True
 
 

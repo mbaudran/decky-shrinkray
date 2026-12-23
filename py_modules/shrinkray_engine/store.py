@@ -35,6 +35,7 @@ from .model import (
     BadStore,
     Busy,
     Damaged,
+    EngineError,
     Game,
     LibraryMissing,
     NoSpace,
@@ -80,6 +81,9 @@ class Store:
         """Hold this game for one worker, or raise Busy at once.
 
         The system lets go of the lock when the holder dies.
+
+        An error of the job becomes LibraryMissing if the library is gone:
+        without its card, everything looks missing or damaged.
         """
         try:
             with suppress(FileExistsError):
@@ -93,9 +97,17 @@ class Store:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise Busy("another job is working on this game") from error
-            yield
+            try:
+                yield
+            except (EngineError, OSError) as error:
+                if not self.has_library():
+                    raise LibraryMissing("the Steam library is gone") from error
+                raise
         finally:
             os.close(fd)
+
+    def has_library(self) -> bool:
+        return os.path.isdir(self.path.parent.parent)
 
     def open_job(self, game: Game, folder_may_be_missing: bool = False) -> OpenJob:
         """Start or continue a job: tidy up, check, and read the state.

@@ -737,6 +737,29 @@ def test_card_taken_out_during_the_job_is_not_damage(packed):
     assert_restored(game, data, before)
 
 
+@pytest.mark.parametrize("moment", ["between chunks", "while reading"])
+def test_card_taken_out_while_packing_again_is_not_damage(packed, moment):
+    game, data, before = packed
+    assert restore(game, stop_after(4)) is False
+    away = game.library.with_name("card taken out")
+
+    def take_out(*progress):
+        if game.library.exists():
+            game.library.rename(away)
+        return False
+
+    stop, progress = (take_out, quiet)
+    if moment == "while reading":
+        stop, progress = (never, take_out)
+    with pytest.raises(LibraryMissing):
+        continue_pack(game, None, progress, stop)
+    assert not game.library.exists()
+    away.rename(game.library)
+    assert resume(game).completed
+    assert restore(game)
+    assert_restored(game, data, before)
+
+
 def test_library_is_looked_for_before_reporting_damage(packed, monkeypatch):
     game, *_ = packed
     flip(Store(store_dir(game)).chunk_path("00002.lz4"))
