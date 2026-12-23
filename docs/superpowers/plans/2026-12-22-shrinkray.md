@@ -31,6 +31,21 @@
 4. **Game or library paths with spaces, quotes, accents or leading dashes:** handled as ordinary names. (Tasks 2, 3)
 5. **Steam reinstalls files over a compressed game:** restore reports a conflict and leaves both copies. (Task 5)
 
+## Order and safety model (amended 2026-12-23)
+
+Tasks 2, 4, 5 and 6 do not depend on how Steam behaves, so they are built first. Task 3's file selection waits until we know whether Steam's own file list can be read. Until then, callers pass the list of files to `pack`.
+
+These rules bind Tasks 4 to 6:
+
+- **Both jobs are repeatable loops over the manifest.** `pack` makes every chunk present and verified, then deletes originals. `unpack` makes every original present, then deletes chunks. Running either again after an interruption continues it. Undoing an interrupted pack is `unpack`; undoing an interrupted restore is `pack` on the existing manifest.
+- **A chunk counts as good** only if its file exists and its latest journal event is `verified`. Append `dropped {chunk}` *before* deleting or replacing a chunk, so an old `verified` can never vouch for a new file.
+- **An original is deleted** only when every chunk holding a piece of it is good and its size and mtime still match the manifest. So a file that is missing from the game must be recoverable from good chunks; if it isn't, stop with an error and delete nothing.
+- **Order for power loss:** data file `fsync`, folder `fsync`, journal `fsync`, and only then the deletion.
+- **One worker per game:** a non-blocking `flock` on a lock file in the game's store, held for the whole job; a second worker gets `Busy`. It must work between the plugin and `restore.sh`.
+- **Temporary files have unique names.** A killed parent can leave a compressor running for a moment. Leftover temporary files are removed at the start of a job.
+- **The manifest holds the install folder's name, not a full path,** because a microSD card can be mounted elsewhere. Paths read from a manifest are checked: relative, no `..`, and no symlinked folder on the way.
+- **The store is removed in one step:** rename it to a trash name, then delete it, so a half-deleted store is never mistaken for a real one.
+
 ## Files
 
 | File | Responsibility |
@@ -39,6 +54,7 @@
 | `py_modules/shrinkray_engine/methods.py` | Method table, tool lookup, compress/decompress streams |
 | `py_modules/shrinkray_engine/scan.py` | Steam manifest reading, choosing eligible files |
 | `py_modules/shrinkray_engine/store.py` | Manifest and journal on disk |
+| `py_modules/shrinkray_engine/model.py` | `Game`, `FileEntry` and the shared errors |
 | `py_modules/shrinkray_engine/pack.py` | Compressing |
 | `py_modules/shrinkray_engine/unpack.py` | Restoring |
 | `py_modules/shrinkray_engine/recover.py` | State after interruption, undo |
@@ -72,14 +88,18 @@
 **Produces:** `Method(id: str, label: str, tool: str, level: int, ext: str)`; `METHODS: dict[str, Method]` with ids `fast` (lz4 1), `balanced` (zstd 3), `strong` (zstd 19), `maximum` (xz 6); `find_tool(name: str, bin_dir: Path | None) -> Path` raising `ToolMissing`; `compress(method, pieces: Iterable[bytes], dest: Path, bin_dir) -> int`; `decompress(method, src: Path, bin_dir) -> Iterator[bytes]`; both raise `ToolFailed`.
 
 - [ ] **Step 1: Failing tests:** for each method, 5 MB of mixed data round-trips exactly, including to a path named `-a "b" é.chunk`; a chunk with one byte flipped or truncated raises `ToolFailed` or yields different data; a missing tool raises `ToolMissing`.
-- [ ] **Step 2:** Implement with `subprocess` pipes, list arguments (no shell), all threads, `nice` 10, and `LD_LIBRARY_PATH` removed from the child environment, because Decky is a PyInstaller build. Drain stderr so a full pipe cannot deadlock.
+- [ ] **Step 2:** Implement with `subprocess` pipes, list arguments (no shell), all threads, `nice` 10, and `LD_LIBRARY_PATH` removed from the child environment, because Decky is a PyInstaller build. Also remove `ZSTD_CLEVEL`, `ZSTD_NBTHREADS`, `XZ_OPT` and `XZ_DEFAULTS`, which would change the settings. `compress` flushes `dest` to disk and returns its size. Closing the `decompress` iterator early must not leave a process behind. Drain stderr so a full pipe cannot deadlock.
 - [ ] **Step 3:** `pytest tests/test_methods.py -v` passes. Commit.
 
 ### Task 3: Scanning
 
-**Files:** Create `scan.py`, `tests/conftest.py`, `tests/test_scan.py`.
+**On hold** until the file-list question above is answered.
 
-**Produces:** `Game(appid: int, name: str, library: Path, install_dir: Path, last_updated: int, size: int)`; `find_libraries(steam_root: Path) -> list[Path]`; `find_games(library: Path) -> list[Game]`; `FileEntry(path: str, size: int, mode: int, mtime_ns: int)`; `eligible_files(game: Game) -> list[FileEntry]` sorted by path, raising `UnknownUpdateTime`. Fixture `fake_game(files: dict[str, tuple[bytes, int]]) -> Game`.
+**Files:** Create `scan.py`, `tests/test_scan.py`.
+
+**Consumes:** `Game` and `FileEntry` from Task 4's `model.py`.
+
+**Produces:** `find_libraries(steam_root: Path) -> list[Path]`; `find_games(library: Path) -> list[Game]`; `eligible_files(game: Game) -> list[FileEntry]` sorted by path, raising `UnknownUpdateTime`.
 
 - [ ] **Step 1: Failing tests:** manifest with quoted names and accents parses; Proton, Steam Linux Runtime and Steamworks Shared are excluded; an `installdir` that escapes `steamapps/common` is rejected; 1,048,575 bytes excluded and 1,048,576 included; mtime of `LastUpdated` included and one second later excluded; symlinks and hard links excluded; `LastUpdated` 0 raises.
 - [ ] **Step 2:** Implement, with a small VDF reader for quoted key/value and nested blocks.
@@ -87,15 +107,17 @@
 
 ### Task 4: Compressing
 
-**Files:** Create `store.py`, `pack.py`, `tests/test_pack.py`.
+**Files:** Create `model.py`, `store.py`, `pack.py`, `tests/conftest.py`, `tests/test_store.py`, `tests/test_pack.py`.
 
-**Consumes:** Tasks 2 and 3.
+**Consumes:** Task 2.
 
-**Produces:** `Store(game_dir: Path)` with `write_manifest`, `read_manifest`, `append(event: dict)` (one JSON line, then `fsync`), `events() -> list[dict]` (ignores a torn last line); manifest `{"version": 1, "appid", "name", "install_dir", "method", "files": [{"path", "size", "mode", "mtime_ns", "pieces": [{"chunk", "offset", "length", "sha256"}]}]}`, written atomically with all pieces planned and hashes stored in the journal's `verified` events; `pack(game, method, bin_dir, progress: Callable[[int, int], None], should_stop: Callable[[], bool], chunk_size=512*1024*1024) -> PackResult`; errors `SourceChanged`, `NoSpace`.
+**Produces:** in `model.py`, `Game(appid: int, name: str, library: Path, install_dir: Path, last_updated: int, size: int)`, `FileEntry(path: str, size: int, mode: int, mtime_ns: int)` and the errors, all under one base `EngineError`; `store_dir(game: Game) -> Path`; fixture `fake_game(files: dict[str, tuple[bytes, int]]) -> Game` with a helper that lists its files as `FileEntry`; `Store(game_dir: Path)` with `lock()` (a context manager raising `Busy`),  `write_manifest`, `read_manifest`, `append(event: dict)` (one JSON line, then `fsync`), `events() -> list[dict]` (ignores a torn last line); manifest `{"version": 1, "appid", "name", "install_dir", "method", "files": [{"path", "size", "mode", "mtime_ns", "pieces": [{"chunk", "offset", "length", "sha256"}]}]}`, written atomically with all pieces planned and hashes stored in the journal's `verified` events; `pack(game, files: list[FileEntry], method, bin_dir, progress: Callable[[int, int], None], should_stop: Callable[[], bool], chunk_size=512*1024*1024, expected_ratio: float = 1.0) -> PackResult(completed: bool, original_bytes: int, compressed_bytes: int)`; `continue_pack(game, bin_dir, progress, should_stop) -> PackResult`, the same loop over an existing manifest; errors `SourceChanged`, `NoSpace`, `AlreadyPacked` (a store exists), `Damaged(chunk: str)`, `Busy`.
 
-Chunks hold the pieces' bytes back to back, so no tar is needed. Journal events in order: `started`, `verified {chunk, piece_hashes, compressed_size}`, `deleted {path}`, `done`.
+Before starting, `pack` raises `NoSpace` unless free space is at least the larger of one chunk and `expected_ratio` times the largest file.
 
-- [ ] **Step 1: Failing tests** with a 1 MB chunk size: after `pack`, eligible originals are gone and protected files are byte-identical; a 3.5 MB file spans several chunks and is deleted only after its last piece is `verified`; a decompressor returning wrong bytes leaves every original in place; a file modified after scanning raises `SourceChanged` and is kept; `ENOSPC` raises `NoSpace` with all data still present; `should_stop` stops at a chunk boundary; folders remain.
+Chunks hold the pieces' bytes back to back, so no tar is needed. Journal events in order: `started {job: "pack"}`, `verified {chunk, piece_hashes, compressed_size}`, `deleted {path}`, `done {job: "pack"}`; plus `dropped {chunk}` as described above.
+
+- [ ] **Step 1: Failing tests** with a 1 MB chunk size: after `pack`, eligible originals are gone and protected files are byte-identical; a 3.5 MB file spans several chunks and is deleted only after its last piece is `verified`; a decompressor returning wrong bytes leaves every original in place; a file modified after scanning raises `SourceChanged` and is kept; `ENOSPC` raises `NoSpace` with all data still present; `should_stop` stops at a chunk boundary; folders remain; `continue_pack` finishes a stopped pack; a chunk with an old `verified` followed by `dropped` is not trusted; a second worker gets `Busy`; a torn last journal line is ignored and the next append is still readable; manifest paths that are absolute, contain `..`, or pass through a symlink are refused.
 - [ ] **Step 2:** Implement: write chunk to a temporary name, `fsync` file and folder, rename, decompress and compare hashes, journal `verified`, recheck size and mtime, delete, journal `deleted`.
 - [ ] **Step 3:** Tests pass. Commit.
 
@@ -103,19 +125,19 @@ Chunks hold the pieces' bytes back to back, so no tar is needed. Journal events 
 
 **Files:** Create `unpack.py`, `tests/test_unpack.py`.
 
-**Produces:** `space_needed(store: Store) -> int`, which is original minus compressed size, plus the larger of 512 MB and the compressed size of the largest file, plus 1 GB; `unpack(game, bin_dir, progress, should_stop) -> None`; errors `Conflict(paths: list[str])`, `Damaged(chunk: str)`, `NoSpace`.
+**Produces:** `space_needed(store: Store) -> int`, which is original minus compressed size, plus the larger of 512 MB and the compressed size of the largest file, plus 1 GB; `unpack(game, bin_dir, progress, should_stop) -> bool`, false when stopped early; errors `Conflict(paths: list[str])`, `Damaged(chunk: str)`, `NoSpace`.
 
-- [ ] **Step 1: Failing tests:** pack then unpack gives identical bytes, modes and mtimes for all four methods; a different file at a target path raises `Conflict`, and both copies survive; an identical file there is accepted; a damaged chunk raises `Damaged`, keeps every chunk, and names it; `ENOSPC` keeps every unrestored chunk; the `.shrinkray/<appid>` folder is gone after success.
-- [ ] **Step 2:** Implement: write to `<name>.shrinkray-part`, verify hashes, set mode and mtime, `fsync`, publish with `os.link` then unlink the part file so an existing file can't be replaced (fall back to an exists check and rename where links are unsupported), journal `restored {path}`, and delete a chunk only when every file using it is restored.
+- [ ] **Step 1: Failing tests:** pack then unpack gives identical bytes, modes and mtimes for all four methods; a different file at a target path raises `Conflict`, and both copies survive; an identical file there is accepted; a damaged chunk raises `Damaged`, keeps every chunk, and names it; `ENOSPC` keeps every unrestored chunk; the `.shrinkray/<appid>` folder is gone after success; a stopped restore continues when run again; unpacking a half-finished pack gives back the original tree without touching originals that were never deleted; a file that is missing from the game and not covered by good chunks raises `Damaged` and deletes nothing; a parent folder replaced by a symlink raises `Conflict`.
+- [ ] **Step 2:** Implement: write to `<name>.shrinkray-part`, verify hashes, set mode and mtime, `fsync`, publish with `os.link` then unlink the part file so an existing file can't be replaced (fall back to an exists check and rename where links are unsupported), journal `restored {path}`, and delete a chunk (after journaling `dropped`) only when every file using it is restored. Journal `started` and `done` with `job: "unpack"`.
 - [ ] **Step 3:** Tests pass. Commit.
 
 ### Task 6: Recovery and undo
 
 **Files:** Create `recover.py`, `tests/test_recover.py`.
 
-**Produces:** `State` enum `NONE, PACKING, PACKED, RESTORING, UNAVAILABLE`; `inspect(game_dir: Path) -> State`; `resume(game, bin_dir, progress, should_stop)`; `undo(game, bin_dir, progress, should_stop)`, which returns an interrupted compression to normal and an interrupted restore to compressed.
+**Produces:** `State` enum `NONE, PACKING, PACKED, RESTORING, UNAVAILABLE`; `inspect(game_dir: Path) -> State`; `resume(game, bin_dir, progress, should_stop) -> bool`; `undo(game, bin_dir, progress, should_stop) -> bool`, which returns an interrupted compression to normal and an interrupted restore to compressed.
 
-- [ ] **Step 1: Failing tests:** run pack and unpack in a child process that sends itself `SIGKILL` before and after every journal append, rename and delete; after each kill, `resume` and `undo` both reach a correct end state with no byte lost. A torn journal line is tolerated. A missing library gives `UNAVAILABLE` and touches nothing.
+- [ ] **Step 1: Failing tests:** run pack and unpack in a child process that sends itself `SIGKILL` before and after every journal append, rename and delete; after each kill, `resume` and `undo` both reach a correct end state with no byte lost. Do the killing by wrapping `os` calls and `Store.append` from the test, not with hooks in the engine. Also kill once *during* a resume and an undo, then recover again. A torn journal line is tolerated. A missing library gives `UNAVAILABLE` and touches nothing.
 - [ ] **Step 2:** Implement by comparing the journal with what is on disk. Discard unverified chunks. Never delete an original without a `verified` event for all its pieces.
 - [ ] **Step 3:** Tests pass. Commit.
 
