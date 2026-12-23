@@ -73,6 +73,20 @@ class Conflict(EngineError):
         self.paths = paths
 
 
+class UndoImpossible(EngineError):
+    """A restore kept files that are not the originals, so it can't be undone.
+
+    It can still be finished.
+    """
+
+    def __init__(self, paths: list):
+        super().__init__(
+            "this restore can only be finished, not undone, because it kept "
+            f"files that differ from the originals: {', '.join(paths)}"
+        )
+        self.paths = paths
+
+
 class Damaged(EngineError):
     """A chunk is missing, or does not give back the original data.
 
