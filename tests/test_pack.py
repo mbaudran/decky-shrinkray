@@ -8,6 +8,7 @@ import pytest
 
 from shrinkray_engine import pack as pack_module
 from shrinkray_engine import store as store_module
+from shrinkray_engine.manifest import chunk_pieces
 from shrinkray_engine.methods import METHODS, ToolMissing
 from shrinkray_engine.model import (
     AlreadyPacked,
@@ -21,7 +22,8 @@ from shrinkray_engine.model import (
     UnsafePath,
 )
 from shrinkray_engine.pack import PackResult, continue_pack, pack
-from shrinkray_engine.store import Store, chunk_pieces, part_path, store_dir
+from shrinkray_engine.paths import part_path
+from shrinkray_engine.store import Store, store_dir
 
 MB = 1 << 20
 KB = 1 << 10

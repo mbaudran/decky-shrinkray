@@ -1,6 +1,6 @@
 """A game's store: its compressed chunks, manifest and journal on disk.
 
-Everything compressing, restoring and recovery share is here.
+Compressing, restoring and recovery all work through this.
 
     <library>/steamapps/.shrinkray/<appid>/
         manifest.json    what was compressed; complete before the first chunk
@@ -27,25 +27,16 @@ import stat
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Iterator, NamedTuple, Optional, Union
+from typing import BinaryIO, Iterator, Optional, Union
 
-from .methods import METHODS, Method, decompress
-from .model import (
-    BadStore,
-    Busy,
-    Damaged,
-    Game,
-    NoSpace,
-    ToolFailed,
-    UnsafePath,
-)
+from .manifest import check_manifest, is_count
+from .methods import Method, decompress
+from .model import BadStore, Busy, Damaged, Game, NoSpace, ToolFailed
+from .paths import clean_parts, fsync_folder, install_folder, resolve_inside
 
-VERSION = 1
 MANIFEST = "manifest.json"
 JOURNAL = "journal.jsonl"
-CHUNK_NAME = re.compile(r"[0-9]+\.(lz4|zst|xz)")
 TEMPORARY_NAME = re.compile(r"[0-9a-f]{16}\.tmp")
-PART_NAME = re.compile(r"\.[0-9a-f]{16}\.shrinkray-part")
 
 
 @contextmanager
@@ -57,180 +48,6 @@ def full_disk_as_no_space():
         if error.errno in (errno.ENOSPC, errno.EDQUOT):
             raise NoSpace("not enough free space on the drive") from error
         raise
-
-
-def fsync_folder(folder: Path) -> None:
-    """Make names created, renamed or deleted in a folder survive power loss."""
-    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-# Game files
-
-
-def install_folder(game: Game) -> Path:
-    """The game's folder, if it is a real one directly in steamapps/common."""
-    common = Path(game.library) / "steamapps" / "common"
-    given = Path(game.install_dir)
-    folder = common / given.name
-    try:
-        if (
-            _is_plain_name(given.name)
-            and os.path.samefile(given.parent, common)
-            and stat.S_ISDIR(os.lstat(folder).st_mode)
-        ):
-            return folder
-    except FileNotFoundError:
-        pass
-    raise UnsafePath(f"{given} is not a folder directly inside {common}")
-
-
-def resolve_inside(folder: Path, relative: str) -> Path:
-    """The path of a game file, which may not exist.
-
-    Raises UnsafePath if it could lead out of the folder: an absolute path,
-    a "..", or a symlink among its parent folders. The file itself is not
-    looked at.
-    """
-    _check_relative(relative)
-    parent = Path(folder)
-    for name in relative.split("/")[:-1]:
-        parent = parent / name
-        try:
-            info = os.lstat(parent)
-        except FileNotFoundError:
-            break
-        if not stat.S_ISDIR(info.st_mode):
-            raise UnsafePath(f"{relative!r} passes through something not a folder")
-    return Path(folder) / relative
-
-
-def is_original(info: os.stat_result, file: dict) -> bool:
-    """Whether a file's lstat is that of the file the manifest describes."""
-    return (
-        stat.S_ISREG(info.st_mode)
-        and info.st_nlink == 1
-        and info.st_size == file["size"]
-        and info.st_mtime_ns == file["mtime_ns"]
-    )
-
-
-def part_path(target: Path) -> Path:
-    """A new temporary name beside a game file that is being restored."""
-    return target.with_name(f".{secrets.token_hex(8)}.shrinkray-part")
-
-
-def game_parents(folder: Path, manifest: dict) -> list:
-    """The existing folders that hold the manifest's files."""
-    parents = {
-        resolve_inside(folder, file["path"]).parent: None
-        for file in manifest["files"]
-    }
-    return [parent for parent in parents if parent.is_dir()]
-
-
-def clean_parts(folder: Path, manifest: dict) -> None:
-    """Remove what a killed restore left half-written among the game's files."""
-    for parent in game_parents(folder, manifest):
-        for name in os.listdir(parent):
-            if PART_NAME.fullmatch(name):
-                os.unlink(parent / name)
-
-
-# Manifest contents
-
-
-class Piece(NamedTuple):
-    file: dict  # the file's record in the manifest
-    file_offset: int  # where the piece starts in that file
-    length: int
-
-
-def chunk_pieces(manifest: dict) -> dict:
-    """Map each chunk to its pieces, in the order they are stored in it."""
-    chunks = {}
-    for file in manifest["files"]:
-        file_offset = 0
-        for piece in file["pieces"]:
-            pieces = chunks.setdefault(piece["chunk"], [])
-            pieces.append((piece["offset"], Piece(file, file_offset, piece["length"])))
-            file_offset += piece["length"]
-    return {
-        chunk: [piece for _, piece in sorted(pieces, key=lambda item: item[0])]
-        for chunk, pieces in chunks.items()
-    }
-
-
-def check_manifest(manifest: dict) -> None:
-    """Raise unless every field is sound and every byte of every file has a place."""
-    try:
-        if manifest["version"] != VERSION:
-            raise BadStore(f"unknown manifest version {manifest['version']!r}")
-        if not _is_plain_name(manifest["install_dir"]):
-            raise UnsafePath(f"bad install folder {manifest['install_dir']!r}")
-        sound = (
-            type(manifest["appid"]) is int
-            and isinstance(manifest["name"], str)
-            and manifest["method"] in METHODS
-            and len(manifest["files"]) > 0
-        )
-        paths = set()
-        used = {}
-        for file in manifest["files"]:
-            _check_relative(file["path"])
-            paths.add(file["path"])
-            sound = (
-                sound
-                and _is_count(file["mode"])
-                and type(file["mtime_ns"]) is int
-                and _is_count(file["size"])
-                and file["size"] == sum(p["length"] for p in file["pieces"]) > 0
-            )
-            for piece in file["pieces"]:
-                sound = (
-                    sound
-                    and CHUNK_NAME.fullmatch(piece["chunk"]) is not None
-                    and _is_count(piece["offset"])
-                    and _is_count(piece["length"])
-                    and piece["length"] > 0
-                )
-                used.setdefault(piece["chunk"], []).append(
-                    (piece["offset"], piece["length"])
-                )
-        sound = sound and len(paths) == len(manifest["files"])
-        for places in used.values():
-            end = 0
-            for offset, length in sorted(places):
-                sound = sound and offset == end
-                end = offset + length
-    except (KeyError, TypeError, AttributeError) as error:
-        raise BadStore(f"the manifest is damaged: {error!r}") from error
-    if not sound:
-        raise BadStore("the manifest is damaged")
-
-
-def _is_count(value) -> bool:
-    return type(value) is int and value >= 0
-
-
-def _is_plain_name(name) -> bool:
-    return (
-        isinstance(name, str)
-        and name not in ("", ".", "..")
-        and "/" not in name
-        and "\0" not in name
-    )
-
-
-def _check_relative(path) -> None:
-    if not isinstance(path, str) or not all(map(_is_plain_name, path.split("/"))):
-        raise UnsafePath(f"{path!r} is not a plain relative path")
-
-
-# The store
 
 
 @dataclass(frozen=True)
@@ -295,11 +112,7 @@ class Store:
 
     @full_disk_as_no_space()
     def write_manifest(self, manifest: dict) -> None:
-        """Write the manifest in one step, creating the store if needed.
-
-        A piece's offset is its place in the chunk. Its sha256 is None: it is
-        not known yet, and is recorded in the chunk's verified event.
-        """
+        """Write the manifest in one step, creating the store if needed."""
         check_manifest(manifest)
         for folder in (self.path.parent, self.path):
             with suppress(FileExistsError):
@@ -386,7 +199,7 @@ class Store:
                 if not (
                     isinstance(event.get("chunk"), str)
                     and isinstance(event.get("piece_hashes"), list)
-                    and _is_count(event.get("compressed_size"))
+                    and is_count(event.get("compressed_size"))
                 ):
                     raise BadStore("the journal has a damaged verified event")
                 verified[event["chunk"]] = event

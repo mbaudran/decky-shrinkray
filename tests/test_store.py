@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from shrinkray_engine import methods, model, store as store_module
+from shrinkray_engine.manifest import chunk_pieces
 from shrinkray_engine.methods import METHODS, compress
 from shrinkray_engine.model import (
     BadStore,
@@ -20,16 +21,13 @@ from shrinkray_engine.model import (
     NoSpace,
     UnsafePath,
 )
-from shrinkray_engine.store import (
-    Store,
-    chunk_pieces,
+from shrinkray_engine.paths import (
     clean_parts,
     install_folder,
-    missing_files,
     part_path,
     resolve_inside,
-    store_dir,
 )
+from shrinkray_engine.store import Store, missing_files, store_dir
 
 VERIFIED = {
     "event": "verified",

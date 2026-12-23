@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
+from .manifest import VERSION, check_manifest, chunk_pieces
 from .methods import BLOCK, METHODS, Method, compress, find_tool
 from .model import (
     AlreadyPacked,
@@ -31,20 +32,19 @@ from .model import (
     NoSpace,
     SourceChanged,
 )
-from .store import (
-    MANIFEST,
-    VERSION,
-    OpenJob,
-    Store,
-    check_manifest,
-    chunk_pieces,
+from .paths import (
     fsync_folder,
-    full_disk_as_no_space,
     game_parents,
     install_folder,
     is_original,
-    missing_files,
     resolve_inside,
+)
+from .store import (
+    MANIFEST,
+    OpenJob,
+    Store,
+    full_disk_as_no_space,
+    missing_files,
     store_dir,
 )
 
