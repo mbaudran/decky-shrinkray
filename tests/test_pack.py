@@ -572,7 +572,7 @@ def test_a_piece_of_a_missing_file_never_matches(small, entries):
     pieces = chunk_pieces(Store(store_dir(game)).read_manifest())["00000.lz4"]
     originals = pack_module._Originals(game.install_dir)
     with pytest.raises(SourceChanged, match="gone"):
-        originals.check(pieces[0], "0" * 64)
+        originals.check(pieces[0], "0" * 64, lambda count: None)
 
 
 def test_file_that_comes_back_to_an_unchecked_chunk_is_kept(small, entries):
@@ -648,7 +648,7 @@ def full_disk(*args, **kwargs):
 def test_full_disk_while_compressing(small, entries, monkeypatch):
     game, data = small
 
-    def half_written(method, pieces, dest, bin_dir):
+    def half_written(method, pieces, dest, bin_dir, on_wait):
         dest.write_bytes(b"half")
         full_disk()
 

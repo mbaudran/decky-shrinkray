@@ -1500,7 +1500,7 @@ def assert_nothing_lost(game, data, moment):
 def quick_tools(monkeypatch):
     """Compress without starting programs, which are no steps to be killed at."""
 
-    def compress_here(method, pieces, dest, bin_dir):
+    def compress_here(method, pieces, dest, bin_dir, on_wait):
         with open(dest, "wb") as out:
             out.write(zlib.compress(b"".join(map(bytes, pieces)), 1))
             out.flush()

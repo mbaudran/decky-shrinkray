@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from .control import Progress, ShouldStop
+from .control import Progress, ShouldStop, StopCheck, Stopped
 from .manifest import VERSION, Piece, chunk_pieces, file_places
 from .methods import BLOCK, METHODS, Method, compress, find_tool
 from .model import (
@@ -35,7 +35,6 @@ from .model import (
     BadInput,
     BadStore,
     Damaged,
-    EngineError,
     FileEntry,
     Game,
     NoSpace,
@@ -61,7 +60,7 @@ from .store import (
 
 CHUNK_SIZE = 512 * 1024 * 1024
 
-OnRead = Optional[Callable[[int], None]]
+OnRead = Callable[[int], None]
 
 
 @dataclass(frozen=True)
@@ -87,10 +86,11 @@ def pack(
     """Compress the given files of a game and delete them.
 
     The caller chooses the files; pack does not judge whether one could be a
-    save. Progress is told (bytes done, bytes in total). When should_stop
-    returns true the job ends after the current chunk with completed=False,
-    and continue_pack finishes it. It also does so after any error, once the
-    cause is gone.
+    save. progress and should_stop work as control.py tells; blocking inside
+    progress pauses the job. When should_stop returns true, the chunk that is
+    not finished is thrown away and the job ends with completed=False, and
+    continue_pack finishes it. It also does so after any error, once the cause
+    is gone.
     """
     _check_input(files, method, chunk_size)
     find_tool(method.tool, bin_dir)
@@ -108,7 +108,7 @@ def pack(
         if free < needed:
             raise NoSpace(f"{needed:.0f} bytes must be free, but only {free} are")
         store.write_manifest(manifest)
-        return _Packer(store, game, bin_dir, progress).run(should_stop)
+        return _Packer(store, game, bin_dir, progress, should_stop).run()
 
 
 @full_disk_as_no_space()
@@ -132,7 +132,7 @@ def continue_locked_pack(
     should_stop: ShouldStop,
 ) -> PackResult:
     """continue_pack for a caller that already holds the store's lock."""
-    return _Packer(store, game, bin_dir, progress).run(should_stop)
+    return _Packer(store, game, bin_dir, progress, should_stop).run()
 
 
 def _check_input(files: list, method: Method, chunk_size: int) -> None:
@@ -228,12 +228,18 @@ class _Packer:
     """One run of the job. The store's lock must be held."""
 
     def __init__(
-        self, store: Store, game: Game, bin_dir: Optional[Path], progress: Progress
+        self,
+        store: Store,
+        game: Game,
+        bin_dir: Optional[Path],
+        progress: Progress,
+        should_stop: ShouldStop,
     ):
         job = store.open_job(game)
         self.store = store
         self.bin_dir = bin_dir
         self.progress = progress
+        self.stop = StopCheck(should_stop)
         self.manifest = job.manifest
         self.folder = job.folder
         self.verified = job.verified
@@ -244,31 +250,37 @@ class _Packer:
         self.places = file_places(self.chunks)
         self.checked = set()  # chunks that were decompressed in this run
         self.shown = 0  # the progress told so far
+        self.original = 0  # bytes in the chunks that are finished
+        self.compressed = 0
 
-    def run(self, should_stop: ShouldStop) -> PackResult:
+    def run(self) -> PackResult:
         self._check_start()
         self.store.append({"event": "started", "job": "pack"})
-        original = compressed = 0
-        for chunk, pieces in self.chunks.items():
-            if should_stop():
-                return PackResult(False, original, compressed)
-            if not self._is_sound(chunk, original):
-                if not self._compare_other_chunks(chunk, should_stop):
-                    return PackResult(False, original, compressed)
-                self._make_chunk(chunk, original)
-            original += sum(piece.length for piece in pieces)
-            compressed += self.verified[chunk]["compressed_size"]
-            self._show(original)
-            for piece in pieces:
-                # Only at a file's last chunk, so that each chunk of a big
-                # file is compared in its own turn, and stops are noticed.
-                if self.places[piece.file["path"]][-1][0] == chunk:
-                    self._delete_if_packed(piece.file)
+        try:
+            for chunk in self.chunks:
+                self._pack_chunk(chunk)
+        except Stopped:
+            return PackResult(False, self.original, self.compressed)
         self._check_end()
         for parent in game_parents(self.folder, self.manifest):
             fsync_folder(parent)
         self.store.append({"event": "done", "job": "pack"})
-        return PackResult(True, original, compressed)
+        return PackResult(True, self.original, self.compressed)
+
+    def _pack_chunk(self, chunk: str) -> None:
+        self.stop.now()
+        pieces = self.chunks[chunk]
+        if not self._is_sound(chunk, self.original):
+            self._compare_other_chunks(chunk)
+            self._make_chunk(chunk, self.original)
+        self.original += sum(piece.length for piece in pieces)
+        self.compressed += self.verified[chunk]["compressed_size"]
+        self._show(self.original)
+        for piece in pieces:
+            # Only at a file's last chunk, so that each chunk of a big file is
+            # compared in its own turn.
+            if self.places[piece.file["path"]][-1][0] == chunk:
+                self._delete_if_packed(piece.file)
 
     def _check_start(self) -> None:
         """Look at everything before changing anything."""
@@ -293,6 +305,16 @@ class _Packer:
         """Tell the progress. It stands still while something is done again."""
         self.shown = max(self.shown, done)
         self.progress(self.shown, self.total)
+
+    def _checked(self, count: int) -> None:
+        """Let the caller pause or stop while something is only compared."""
+        self._show(self.shown)
+        self.stop.worked(count)
+
+    def _wait(self) -> None:
+        """The same while a compressor is busy."""
+        self._show(self.shown)
+        self.stop.now()
 
     def _decompress(self, chunk: str, hashes: list) -> Iterator[bytes]:
         """Read a chunk from the drive. Raises Damaged on any difference."""
@@ -329,6 +351,7 @@ class _Packer:
             nonlocal worked
             worked += count
             self._show(done_before + size * worked // work)
+            self.stop.worked(count)
 
         for piece, sha256 in there:
             self.originals.check(piece, sha256, advance)
@@ -352,11 +375,11 @@ class _Packer:
                 os.fsync(original.fileno())
         flush_folders(self.folder, self.manifest)
 
-    def _compare_other_chunks(self, chunk: str, should_stop: ShouldStop) -> bool:
+    def _compare_other_chunks(self, chunk: str) -> None:
         """Compare a chunk's files with their pieces in other good chunks.
 
         Making the chunk needs this. It can take long for a big file, so it is
-        done here, piece by piece. Returns False if the job was stopped.
+        done here, piece by piece.
         """
         for piece in self.chunks[chunk]:
             for other, number, part in self.places[piece.file["path"]]:
@@ -366,31 +389,28 @@ class _Packer:
                     or self.originals.was_read(part)
                 ):
                     continue
-                if should_stop():
-                    return False
-                self.originals.check(
-                    part,
-                    self.verified[other]["piece_hashes"][number],
-                    lambda count: self._show(self.shown),
-                )
-        return True
+                self.stop.now()
+                sha256 = self.verified[other]["piece_hashes"][number]
+                self.originals.check(part, sha256, self._checked)
 
     def _check_good_pieces(self, file: dict) -> None:
         """Raise SourceChanged unless a file matches what good chunks hold of it."""
         for chunk, number, piece in self.places[file["path"]]:
             if self.store.is_good(chunk, self.verified):
                 sha256 = self.verified[chunk]["piece_hashes"][number]
-                self.originals.check(piece, sha256)
+                self.originals.check(piece, sha256, self._checked)
 
     def _make_chunk(self, chunk: str, done_before: int) -> None:
-        """Write and verify one chunk. After an error, no file of it is left."""
+        """Write and verify one chunk. After an error or a stop, none of it is left."""
         pieces = self.chunks[chunk]
         path = self.store.chunk_path(chunk)
         temporary = self.store.temporary()
         hashes = []
         try:
             blocks = self._read_pieces(pieces, hashes, done_before)
-            size = compress(self.method, blocks, temporary, self.bin_dir)
+            size = compress(
+                self.method, blocks, temporary, self.bin_dir, self._wait
+            )
             for piece in pieces:
                 self._check_good_pieces(piece.file)
             for piece in pieces:
@@ -401,7 +421,7 @@ class _Packer:
                 self.store.append({"event": "dropped", "chunk": chunk})
                 del self.verified[chunk]
             os.replace(temporary, path)
-        except (EngineError, OSError):
+        except Exception:
             discard(temporary)
             raise
         event = {
@@ -412,10 +432,10 @@ class _Packer:
         }
         try:
             fsync_folder(self.store.path)
-            for _ in self._decompress(chunk, hashes):
-                pass
+            for block in self._decompress(chunk, hashes):
+                self._checked(len(block))
             self.store.append(event)
-        except (EngineError, OSError):
+        except Exception:
             discard(path)
             raise
         self.verified[chunk] = event
@@ -438,6 +458,7 @@ class _Packer:
                 yield block
                 done += len(block)
                 self._show(done)
+                self.stop.worked(len(block))
             hashes.append(digest.hexdigest())
 
     def _delete_if_packed(self, file: dict) -> None:
@@ -514,7 +535,7 @@ class _Originals:
         seen = self.seen.get((piece.file["path"], piece.file_offset))
         return seen is not None and seen == self.find(piece.file)
 
-    def check(self, piece: Piece, sha256: str, on_read: OnRead = None) -> None:
+    def check(self, piece: Piece, sha256: str, on_read: OnRead) -> None:
         """Raise SourceChanged unless the file holds the piece with this hash."""
         path = piece.file["path"]
         if self.was_read(piece):
@@ -522,8 +543,7 @@ class _Originals:
         digest = hashlib.sha256()
         for block in self.read(piece):
             digest.update(block)
-            if on_read is not None:
-                on_read(len(block))
+            on_read(len(block))
         self.check_unchanged(piece)
         if digest.hexdigest() != sha256:
             raise SourceChanged(f"{path} is not the file that was compressed")

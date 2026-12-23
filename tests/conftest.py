@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from shrinkray_engine import methods
 from shrinkray_engine.model import FileEntry, Game
 
 LAST_UPDATED = 1_700_000_000
@@ -48,3 +49,9 @@ def entries():
         return found
 
     return list_entries
+
+
+@pytest.fixture(autouse=True)
+def patient(monkeypatch):
+    """A slow computer must not change how often a job asks whether to stop."""
+    monkeypatch.setattr(methods, "WAIT", 60)

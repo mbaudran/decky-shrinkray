@@ -4,18 +4,20 @@ Data is streamed through pipes, so memory use does not grow with the input.
 """
 
 import os
+import select
 import shutil
 import subprocess
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Iterable, Iterator, Optional
+from typing import BinaryIO, Callable, Iterable, Iterator, Optional
 
 from .model import ToolFailed, ToolMissing
 
 BLOCK = 1 << 20
 STDERR_KEPT = 4096
+WAIT = 0.25  # seconds between two calls of on_wait
 
 # Variables that would change how a tool runs. LD_LIBRARY_PATH is set by
 # Decky's PyInstaller build and would make system tools load its libraries.
@@ -72,8 +74,12 @@ def compress(
     pieces: Iterable[bytes],
     dest: Path,
     bin_dir: Optional[Path],
+    on_wait: Callable[[], None] = lambda: None,
 ) -> int:
     """Compress the pieces into dest, flush it to disk and return its size.
+
+    on_wait is called every WAIT seconds while the tool is at work and takes no
+    more input. If it raises, as if the pieces raise, the tool is ended.
 
     Errors writing dest, such as a full drive, are raised as OSError. After
     any error an incomplete dest may be left behind.
@@ -92,7 +98,11 @@ def compress(
             )
             writer.start()
             try:
-                all_taken = _feed(child.stdin, pieces)
+                all_taken = _feed(child.stdin, pieces, on_wait)
+                while writer.is_alive():
+                    writer.join(WAIT)
+                    if writer.is_alive():
+                        on_wait()
             except BaseException:
                 child.kill()
                 raise
@@ -178,13 +188,26 @@ def _running(tool: str, command: list, stdin):
                     pass  # unsent input for a process that has ended
 
 
-def _feed(stdin: BinaryIO, pieces: Iterable[bytes]) -> bool:
+def _feed(
+    stdin: BinaryIO, pieces: Iterable[bytes], on_wait: Callable[[], None]
+) -> bool:
     """Send every piece to the tool. False if it stopped reading early."""
+    fd = stdin.fileno()
+    os.set_blocking(fd, False)
+    room = select.poll()
+    room.register(fd, select.POLLOUT)
     for piece in pieces:
-        try:
-            stdin.write(piece)
-        except BrokenPipeError:
-            return False
+        rest = memoryview(piece)
+        while rest:
+            if not room.poll(WAIT * 1000):
+                on_wait()
+                continue
+            try:
+                rest = rest[os.write(fd, rest) :]
+            except BlockingIOError:
+                continue
+            except BrokenPipeError:
+                return False
     try:
         stdin.close()
     except BrokenPipeError:

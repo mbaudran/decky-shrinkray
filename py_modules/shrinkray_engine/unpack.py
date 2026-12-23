@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from .control import OnKept, Progress, ShouldStop
+from .control import OnKept, Progress, ShouldStop, StopCheck, Stopped
 from .manifest import Piece, chunk_pieces, file_places
 from .methods import BLOCK, METHODS, find_tool
 from .model import (
@@ -78,10 +78,10 @@ def unpack(
 ) -> bool:
     """Give a game its files back and remove its store.
 
-    Progress is told (bytes done, bytes in total). When should_stop returns
-    true the job ends before the next chunk and returns False. Calling unpack
-    again finishes it, as it does after any error once the cause is gone. A
-    file that spans chunks and was not complete is then started over.
+    progress and should_stop work as control.py tells; blocking inside progress
+    pauses the job. When should_stop returns true, files that are not complete
+    are thrown away and the job returns False. Calling unpack again finishes
+    it, as it does after any error once the cause is gone.
 
     on_kept is told the path of each file that is not the original but stays,
     because the original can't be given back. A later run tells it again.
@@ -106,15 +106,11 @@ def unpack_locked(
     unpacker = _Unpacker(store, game, bin_dir, progress, should_stop)
     try:
         unpacker.run(on_kept)
-    except _Stopped:
+    except Stopped:
         return False
     finally:
         unpacker.discard_parts()
     return True
-
-
-class _Stopped(Exception):
-    """should_stop returned true."""
 
 
 @dataclass
@@ -141,7 +137,7 @@ class _Unpacker:
         self.store = store
         self.bin_dir = bin_dir
         self.progress = progress
-        self.should_stop = should_stop
+        self.stop = StopCheck(should_stop)
         self.manifest = job.manifest
         self.folder = job.folder
         self.verified = job.verified
@@ -180,7 +176,7 @@ class _Unpacker:
                 on_kept(file["path"])
         waiting = []  # chunks that were read, but have files not yet back
         for chunk in self.chunks:
-            self._stop_if_asked()
+            self.stop.now()
             self._bring_back(chunk)
             waiting.append(chunk)
             waiting = [chunk for chunk in waiting if not self._drop_if_done(chunk)]
@@ -198,10 +194,6 @@ class _Unpacker:
         part = self.parts.pop(path)
         os.close(part.fd)
         discard(part.path)
-
-    def _stop_if_asked(self) -> None:
-        if self.should_stop():
-            raise _Stopped
 
     # Before anything is changed
 
@@ -290,10 +282,21 @@ class _Unpacker:
             if identity(os.fstat(fd)) != identity(info):
                 return False
             for chunk, number, piece in places:
-                self._stop_if_asked()
-                if _hash_piece(source, piece) != hashes[chunk][number]:
+                self.stop.now()
+                if self._hash_piece(source, piece) != hashes[chunk][number]:
                     return False
         return True
+
+    def _hash_piece(self, source, piece: Piece) -> str:
+        digest = hashlib.sha256()
+        source.seek(piece.file_offset)
+        left = piece.length
+        while left and (block := source.read(min(left, BLOCK))):
+            digest.update(block)
+            left -= len(block)
+            self._advance(0)
+            self.stop.worked(len(block))
+        return digest.hexdigest()
 
     # Folders
 
@@ -431,7 +434,8 @@ class _Unpacker:
                 if part is not None:
                     _write(part.fd, block, offset)
                     offset += len(block)
-                    self._advance(len(block))
+                self._advance(len(block) if part is not None else 0)
+                self.stop.worked(len(block))
         self._finish_piece(pieces[current])
 
     def _part(self, file: dict) -> Optional[_Part]:
@@ -496,16 +500,6 @@ class _Unpacker:
         except FileNotFoundError:
             pass  # never made, or deleted by a run that was interrupted
         return True
-
-
-def _hash_piece(source, piece: Piece) -> str:
-    digest = hashlib.sha256()
-    source.seek(piece.file_offset)
-    left = piece.length
-    while left and (block := source.read(min(left, BLOCK))):
-        digest.update(block)
-        left -= len(block)
-    return digest.hexdigest()
 
 
 def _write(fd: int, block, offset: int) -> None:
