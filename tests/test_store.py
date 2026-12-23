@@ -18,6 +18,8 @@ from shrinkray_engine.model import (
     Busy,
     Damaged,
     EngineError,
+    InstallFolderMissing,
+    LibraryMissing,
     NoSpace,
     UnsafePath,
 )
@@ -91,6 +93,9 @@ def test_errors_share_one_base():
         model.Busy,
         model.BadStore,
         model.UnsafePath,
+        model.BadInput,
+        model.LibraryMissing,
+        model.InstallFolderMissing,
     ):
         assert issubclass(error, EngineError)
     assert methods.ToolFailed is model.ToolFailed
@@ -294,6 +299,22 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"event": "dropped"},
+        {"event": "dropped", "path": "00000.zst"},
+        {"event": "dropped", "chunk": 0},
+        {"event": "dropped", "chunk": "a.bin"},
+    ],
+)
+def test_malformed_dropped_event_is_an_error(filled, event):
+    filled.append(VERIFIED)
+    filled.append(event)
+    with pytest.raises(BadStore):
+        filled.verified()
+
+
 def test_read_chunk_splits_and_checks_the_pieces(filled):
     method = METHODS["balanced"]
     chunk = "00000.zst"
@@ -406,7 +427,7 @@ def test_removing_the_store_keeps_the_lock_working(filled):
 
 def test_lock_without_the_library_creates_nothing(tmp_path):
     gone = tmp_path / "card" / "steamapps" / ".shrinkray" / "480"
-    with pytest.raises(BadStore):
+    with pytest.raises(LibraryMissing):
         with Store(gone).lock():
             pass
     assert not (tmp_path / "card").exists()
@@ -443,6 +464,20 @@ def test_interrupted_removal_never_looks_like_a_store(filled, monkeypatch):
     assert len(os.listdir(filled.path.parent)) == 1
     filled.clean()
     assert os.listdir(filled.path.parent) == []
+
+
+def test_trash_is_deleted_only_once_its_new_name_is_on_disk(filled, monkeypatch):
+    parent = filled.path.parent
+    trash = parent / "480.trash-0123456789abcdef"
+    trash.mkdir()
+    inode = parent.stat().st_ino
+    log = []
+    monkeypatch.setattr(os, "fsync", lambda fd: log.append(os.fstat(fd).st_ino))
+    monkeypatch.setattr(
+        store_module.shutil, "rmtree", lambda path, **k: log.append(path)
+    )
+    filled.clean()
+    assert log == [inode, trash]
 
 
 def test_part_files_are_unique_and_cleaned(tmp_path):
@@ -491,13 +526,43 @@ def test_install_folder_must_be_a_real_folder_in_common(fake_game, tmp_path):
         common / "Linked",
         common / "Fake Game" / "sub",
         common / "file",
-        common / "missing",
         common / "..",
         common,
         tmp_path,
     ):
         with pytest.raises(UnsafePath):
             install_folder(replace(game, install_dir=bad))
+
+
+def test_missing_install_folder_and_missing_library(fake_game):
+    game = fake_game({})
+    common = game.install_dir.parent
+    with pytest.raises(InstallFolderMissing):
+        install_folder(replace(game, install_dir=common / "gone"))
+    game.install_dir.rmdir()
+    common.rmdir()
+    with pytest.raises(InstallFolderMissing):
+        install_folder(game)
+    common.parent.rmdir()
+    with pytest.raises(LibraryMissing):
+        install_folder(game)
+
+
+def test_open_job_for_a_caller_that_can_recreate_the_folder(fake_game):
+    game = fake_game({})
+    store = Store(store_dir(game))
+    store.write_manifest(manifest_with())
+    game.install_dir.rmdir()
+    with pytest.raises(InstallFolderMissing):
+        store.open_job(game)
+
+    job = store.open_job(game, folder_may_be_missing=True)
+
+    assert job.folder == game.install_dir
+    assert not job.folder.exists()
+    game.install_dir.symlink_to(game.library)
+    with pytest.raises(UnsafePath):
+        store.open_job(game, folder_may_be_missing=True)
 
 
 def test_open_job_refuses_another_games_store(fake_game):

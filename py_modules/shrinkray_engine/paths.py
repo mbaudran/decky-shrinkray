@@ -6,7 +6,7 @@ import secrets
 import stat
 from pathlib import Path
 
-from .model import Game, UnsafePath
+from .model import Game, InstallFolderMissing, LibraryMissing, UnsafePath
 
 PART_NAME = re.compile(r"\.[0-9a-f]{16}\.shrinkray-part")
 
@@ -34,21 +34,36 @@ def fsync_folder(folder: Path) -> None:
         os.close(fd)
 
 
-def install_folder(game: Game) -> Path:
-    """The game's folder, if it is a real one directly in steamapps/common."""
-    common = Path(game.library) / "steamapps" / "common"
+def install_folder(game: Game, may_be_missing: bool = False) -> Path:
+    """The game's folder, if it is a real one directly in steamapps/common.
+
+    With may_be_missing, a folder that is not there is no error, so that a
+    restore can make it again.
+    """
+    steamapps = Path(game.library) / "steamapps"
+    if not steamapps.is_dir():
+        raise LibraryMissing(f"the Steam library {game.library} is not available")
     given = Path(game.install_dir)
+    common = steamapps / "common"
     folder = common / given.name
+    if not is_plain_name(given.name) or not _is_same_folder(given.parent, common):
+        raise UnsafePath(f"{given} is not directly inside {common}")
     try:
-        if (
-            is_plain_name(given.name)
-            and os.path.samefile(given.parent, common)
-            and stat.S_ISDIR(os.lstat(folder).st_mode)
-        ):
-            return folder
+        info = os.lstat(folder)
     except FileNotFoundError:
-        pass
-    raise UnsafePath(f"{given} is not a folder directly inside {common}")
+        if may_be_missing:
+            return folder
+        raise InstallFolderMissing(f"the game's folder {folder} is gone") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise UnsafePath(f"{folder} is not a real folder")
+    return folder
+
+
+def _is_same_folder(one: Path, other: Path) -> bool:
+    try:
+        return one == other or os.path.samefile(one, other)
+    except FileNotFoundError:
+        return False
 
 
 def resolve_inside(folder: Path, relative: str) -> Path:

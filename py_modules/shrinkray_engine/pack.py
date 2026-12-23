@@ -8,8 +8,10 @@ moment. For each chunk, in this order:
 3. rename it, and flush the folder
 4. decompress it and compare every piece with the hash of the original
 5. journal "verified"
-6. delete each original whose chunks are now all good, after checking once
-   more that it has not changed, and journal "deleted"
+6. delete each original whose chunks are now all good, and journal "deleted"
+
+Before steps 2 and 6, the files must still be the ones that were read, in this
+chunk and in every other chunk that holds a part of them.
 """
 
 import hashlib
@@ -21,11 +23,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from .manifest import VERSION, check_manifest, chunk_pieces
+from .manifest import VERSION, Piece, chunk_pieces
 from .methods import BLOCK, METHODS, Method, compress, find_tool
 from .model import (
     AlreadyPacked,
+    BadInput,
     BadStore,
+    Damaged,
     EngineError,
     FileEntry,
     Game,
@@ -41,7 +45,6 @@ from .paths import (
 )
 from .store import (
     MANIFEST,
-    OpenJob,
     Store,
     full_disk_as_no_space,
     missing_files,
@@ -82,24 +85,23 @@ def pack(
     and continue_pack finishes it. It also does so after any error, once the
     cause is gone.
     """
-    if not files:
-        raise EngineError("there are no files to compress")
+    _check_input(files, method, chunk_size)
     find_tool(method.tool, bin_dir)
     folder = install_folder(game)
     store = Store(store_dir(game))
     with store.lock():
         _check_unused(store)
         manifest = _plan(game, folder.name, files, method, chunk_size)
-        check_manifest(manifest)
+        originals = _Originals(folder)
         for file in manifest["files"]:
-            if not _is_present(folder, file):
+            if originals.find(file) is None:
                 raise SourceChanged(f"{file['path']} is gone")
         needed = max(chunk_size, expected_ratio * max(f.size for f in files))
         free = shutil.disk_usage(store.path.parent).free
         if free < needed:
             raise NoSpace(f"{needed:.0f} bytes must be free, but only {free} are")
         store.write_manifest(manifest)
-        return _run(store, game, bin_dir, progress, should_stop)
+        return _Packer(store, game, bin_dir, progress).run(should_stop)
 
 
 @full_disk_as_no_space()
@@ -112,7 +114,23 @@ def continue_pack(
     """Finish an interrupted pack, or compress again what a restore gave back."""
     store = Store(store_dir(game))
     with store.lock():
-        return _run(store, game, bin_dir, progress, should_stop)
+        return _Packer(store, game, bin_dir, progress).run(should_stop)
+
+
+def _check_input(files: list, method: Method, chunk_size: int) -> None:
+    if not files:
+        raise BadInput("there are no files to compress")
+    if method.id not in METHODS:
+        raise BadInput(f"unknown method {method.id!r}")
+    if chunk_size < 1:
+        raise BadInput(f"the chunk size cannot be {chunk_size}")
+    paths = set()
+    for file in files:
+        if file.size < 1:
+            raise BadInput(f"{file.path!r} is empty and cannot be compressed")
+        if file.path in paths:
+            raise BadInput(f"{file.path!r} is listed twice")
+        paths.add(file.path)
 
 
 def _check_unused(store: Store) -> None:
@@ -189,141 +207,226 @@ def _plan(
     }
 
 
-def _run(
-    store: Store,
-    game: Game,
-    bin_dir: Optional[Path],
-    progress: Progress,
-    should_stop: ShouldStop,
-) -> PackResult:
-    job = store.open_job(game)
-    method = METHODS[job.manifest["method"]]
-    chunks = chunk_pieces(job.manifest)
-    total = sum(file["size"] for file in job.manifest["files"])
+class _Packer:
+    """One run of the job. The store's lock must be held."""
 
-    # Look at everything before changing anything.
-    missing_files(store, job.manifest, job.folder, job.verified)
-    for file in job.manifest["files"]:
-        _is_present(job.folder, file)
+    def __init__(
+        self, store: Store, game: Game, bin_dir: Optional[Path], progress: Progress
+    ):
+        job = store.open_job(game)
+        self.store = store
+        self.bin_dir = bin_dir
+        self.progress = progress
+        self.manifest = job.manifest
+        self.folder = job.folder
+        self.verified = job.verified
+        self.originals = _Originals(job.folder)
+        self.method = METHODS[job.manifest["method"]]
+        self.chunks = chunk_pieces(job.manifest)
+        self.total = sum(file["size"] for file in job.manifest["files"])
+        self.places = {}  # path -> [(chunk, number of the piece in it, piece)]
+        for chunk, pieces in self.chunks.items():
+            for number, piece in enumerate(pieces):
+                self.places.setdefault(piece.file["path"], []).append(
+                    (chunk, number, piece)
+                )
 
-    store.append({"event": "started", "job": "pack"})
-    original = compressed = 0
-    completed = True
-    for chunk, pieces in chunks.items():
-        if should_stop():
-            completed = False
-            break
-        if not store.is_good(chunk, job.verified):
-            _make_chunk(
-                store,
-                job,
-                chunk,
-                pieces,
-                method,
-                bin_dir,
-                lambda done, base=original: progress(base + done, total),
-            )
-        original += sum(piece.length for piece in pieces)
-        compressed += job.verified[chunk]["compressed_size"]
-        progress(original, total)
-        _delete_originals(store, job, [piece.file for piece in pieces])
-
-    if completed:
-        for parent in game_parents(job.folder, job.manifest):
+    def run(self, should_stop: ShouldStop) -> PackResult:
+        self._check_start()
+        self.store.append({"event": "started", "job": "pack"})
+        original = compressed = 0
+        for chunk, pieces in self.chunks.items():
+            if should_stop():
+                return PackResult(False, original, compressed)
+            if self.store.is_good(chunk, self.verified):
+                self._check_present(chunk)
+            else:
+                self._make_chunk(chunk, original)
+            original += sum(piece.length for piece in pieces)
+            compressed += self.verified[chunk]["compressed_size"]
+            self.progress(original, self.total)
+            for piece in pieces:
+                self._delete_if_packed(piece.file)
+        self._check_end()
+        for parent in game_parents(self.folder, self.manifest):
             fsync_folder(parent)
-        store.append({"event": "done", "job": "pack"})
-    return PackResult(completed, original, compressed)
+        self.store.append({"event": "done", "job": "pack"})
+        return PackResult(True, original, compressed)
 
+    def _check_start(self) -> None:
+        """Look at everything before changing anything."""
+        for chunk, pieces in self.chunks.items():
+            event = self.verified.get(chunk)
+            if event is not None and len(event["piece_hashes"]) != len(pieces):
+                raise Damaged(chunk)
+        missing_files(self.store, self.manifest, self.folder, self.verified)
+        for file in self.manifest["files"]:
+            self.originals.find(file)
 
-def _make_chunk(
-    store: Store,
-    job: OpenJob,
-    chunk: str,
-    pieces: list,
-    method: Method,
-    bin_dir: Optional[Path],
-    progress: Callable[[int], None],
-) -> None:
-    """Write and verify one chunk. After an error, no file of it is left."""
-    path = store.chunk_path(chunk)
-    temporary = store.temporary()
-    hashes = []
-    try:
-        blocks = _read_originals(job.folder, pieces, hashes, progress)
-        size = compress(method, blocks, temporary, bin_dir)
-        if chunk in job.verified:
-            # From here on, the old event must not vouch for the new file.
-            store.append({"event": "dropped", "chunk": chunk})
-            del job.verified[chunk]
-        os.replace(temporary, path)
-    except (EngineError, OSError):
-        _discard(temporary)
-        raise
-    try:
-        fsync_folder(store.path)
-        _forget_cached(path)
-        lengths = [piece.length for piece in pieces]
-        for _ in store.read_chunk(chunk, lengths, hashes, method, bin_dir):
-            pass
+    def _check_end(self) -> None:
+        """Raise unless good chunks have replaced every original."""
+        for chunk in self.chunks:
+            if not self.store.is_good(chunk, self.verified):
+                raise Damaged(chunk)
+        for file in self.manifest["files"]:
+            if self.originals.find(file) is not None:
+                raise SourceChanged(f"{file['path']} came back during the job")
+
+    def _check_present(self, chunk: str) -> None:
+        """Compare a chunk from an earlier run with the files still there."""
+        hashes = self.verified[chunk]["piece_hashes"]
+        for piece, sha256 in zip(self.chunks[chunk], hashes):
+            if self.originals.find(piece.file) is not None:
+                self.originals.check(piece, sha256)
+
+    def _check_good_pieces(self, file: dict) -> None:
+        """Raise SourceChanged unless a file matches what good chunks hold of it."""
+        for chunk, number, piece in self.places[file["path"]]:
+            if self.store.is_good(chunk, self.verified):
+                sha256 = self.verified[chunk]["piece_hashes"][number]
+                self.originals.check(piece, sha256)
+
+    def _make_chunk(self, chunk: str, done_before: int) -> None:
+        """Write and verify one chunk. After an error, no file of it is left."""
+        pieces = self.chunks[chunk]
+        path = self.store.chunk_path(chunk)
+        temporary = self.store.temporary()
+        hashes = []
+        try:
+            blocks = self._read_pieces(pieces, hashes, done_before)
+            size = compress(self.method, blocks, temporary, self.bin_dir)
+            for piece in pieces:
+                self._check_good_pieces(piece.file)
+            for piece in pieces:
+                self.originals.check_unchanged(piece)
+            if chunk in self.verified:
+                # From here on, the old event must not vouch for the new file.
+                self.store.append({"event": "dropped", "chunk": chunk})
+                del self.verified[chunk]
+            os.replace(temporary, path)
+        except (EngineError, OSError):
+            _discard(temporary)
+            raise
         event = {
             "event": "verified",
             "chunk": chunk,
             "piece_hashes": hashes,
             "compressed_size": size,
         }
-        store.append(event)
-    except (EngineError, OSError):
-        _discard(path)
-        raise
-    job.verified[chunk] = event
+        try:
+            fsync_folder(self.store.path)
+            _forget_cached(path)
+            lengths = [piece.length for piece in pieces]
+            for _ in self.store.read_chunk(
+                chunk, lengths, hashes, self.method, self.bin_dir
+            ):
+                pass
+            self.store.append(event)
+        except (EngineError, OSError):
+            _discard(path)
+            raise
+        self.verified[chunk] = event
+
+    def _read_pieces(self, pieces: list, hashes: list, done: int) -> Iterator[bytes]:
+        """Yield the pieces' bytes back to back, adding each one's hash to hashes."""
+        for piece in pieces:
+            digest = hashlib.sha256()
+            for block in self.originals.read(piece):
+                digest.update(block)
+                yield block
+                done += len(block)
+                self.progress(done, self.total)
+            hashes.append(digest.hexdigest())
+
+    def _delete_if_packed(self, file: dict) -> None:
+        """Delete an original if it is entirely in good chunks."""
+        if not all(
+            self.store.is_good(piece["chunk"], self.verified)
+            for piece in file["pieces"]
+        ):
+            return
+        found = self.originals.find(file)
+        if found is None:
+            return
+        self._check_good_pieces(file)
+        if self.originals.find(file) != found:
+            raise SourceChanged(f"{file['path']} changed during the job")
+        os.unlink(resolve_inside(self.folder, file["path"]))
+        self.store.append({"event": "deleted", "path": file["path"]})
 
 
-def _read_originals(
-    folder: Path, pieces: list, hashes: list, progress: Callable[[int], None]
-) -> Iterator[bytes]:
-    """Yield the pieces' bytes back to back, adding each one's hash to hashes."""
-    done = 0
-    for piece in pieces:
-        path = resolve_inside(folder, piece.file["path"])
-        if not _is_present(folder, piece.file):
-            raise SourceChanged(f"{piece.file['path']} is gone")
-        digest = hashlib.sha256()
+class _Originals:
+    """The game's files, and what this run knows of each of their pieces.
+
+    Size and mtime alone can't show that a file is the one read before: both
+    can be set back. So for every piece read, this keeps the file's identity,
+    which includes its inode and ctime. A piece read from another identity, or
+    in an earlier run, is only accepted after hashing it again.
+    """
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.seen = {}  # (path, offset in the file) -> identity
+
+    def find(self, file: dict) -> Optional[tuple]:
+        """A file's identity, or None if it is not there.
+
+        Raises SourceChanged if it does not match the manifest.
+        """
+        try:
+            info = os.lstat(resolve_inside(self.folder, file["path"]))
+        except FileNotFoundError:
+            return None
+        if not is_original(info, file):
+            raise SourceChanged(f"{file['path']} changed since it was scanned")
+        return _identity(info)
+
+    def read(self, piece: Piece) -> Iterator[bytes]:
+        """Yield a piece's bytes. Only check_unchanged makes them trustworthy."""
+        path = piece.file["path"]
+        found = self.find(piece.file)
+        if found is None:
+            raise SourceChanged(f"{path} is gone")
         left = piece.length
-        with open(path, "rb") as source:
+        with open(resolve_inside(self.folder, path), "rb") as source:
+            if _identity(os.fstat(source.fileno())) != found:
+                raise SourceChanged(f"{path} was replaced while it was opened")
             source.seek(piece.file_offset)
             while left:
                 block = source.read(min(left, BLOCK))
                 if not block:
-                    raise SourceChanged(f"{piece.file['path']} became shorter")
-                digest.update(block)
+                    raise SourceChanged(f"{path} became shorter")
                 left -= len(block)
                 yield block
-                done += len(block)
-                progress(done)
-        hashes.append(digest.hexdigest())
+        self.seen[path, piece.file_offset] = found
+
+    def check_unchanged(self, piece: Piece) -> None:
+        """Raise SourceChanged if the file was touched since the piece was read."""
+        path = piece.file["path"]
+        if self.find(piece.file) != self.seen[path, piece.file_offset]:
+            raise SourceChanged(f"{path} changed while it was read")
+
+    def check(self, piece: Piece, sha256: str) -> None:
+        """Raise SourceChanged unless the file holds the piece with this hash."""
+        path = piece.file["path"]
+        if self.seen.get((path, piece.file_offset)) == self.find(piece.file):
+            return
+        digest = hashlib.sha256()
+        for block in self.read(piece):
+            digest.update(block)
+        self.check_unchanged(piece)
+        if digest.hexdigest() != sha256:
+            raise SourceChanged(f"{path} is not the file that was compressed")
 
 
-def _delete_originals(store: Store, job: OpenJob, files: list) -> None:
-    """Delete those of the files that are entirely in good chunks."""
-    for file in files:
-        if not all(
-            store.is_good(piece["chunk"], job.verified) for piece in file["pieces"]
-        ):
-            continue
-        if _is_present(job.folder, file):
-            os.unlink(resolve_inside(job.folder, file["path"]))
-            store.append({"event": "deleted", "path": file["path"]})
-
-
-def _is_present(folder: Path, file: dict) -> bool:
-    """False if a file is not there. Raises SourceChanged if it is not the same."""
-    try:
-        info = os.lstat(resolve_inside(folder, file["path"]))
-    except FileNotFoundError:
-        return False
-    if not is_original(info, file):
-        raise SourceChanged(f"{file['path']} changed since it was scanned")
-    return True
+def _identity(info: os.stat_result) -> tuple:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
 
 
 def _forget_cached(path: Path) -> None:

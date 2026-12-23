@@ -32,6 +32,18 @@ class EngineError(Exception):
     """Base of every error the engine raises on purpose."""
 
 
+class BadInput(EngineError, ValueError):
+    """The caller asked for something that makes no sense."""
+
+
+class LibraryMissing(EngineError):
+    """The Steam library is not there, such as a microSD card taken out."""
+
+
+class InstallFolderMissing(EngineError):
+    """The library is there, but the game's folder is not."""
+
+
 class ToolMissing(EngineError):
     """A compression tool is neither installed nor bundled."""
 
@@ -65,7 +77,7 @@ class Busy(EngineError):
 
 
 class BadStore(EngineError):
-    """The store is missing, unreadable, or belongs to another game."""
+    """The manifest or journal is missing, damaged, or belongs to another game."""
 
 
 class UnsafePath(EngineError):

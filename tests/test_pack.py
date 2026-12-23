@@ -12,11 +12,13 @@ from shrinkray_engine.manifest import chunk_pieces
 from shrinkray_engine.methods import METHODS, ToolMissing
 from shrinkray_engine.model import (
     AlreadyPacked,
+    BadInput,
     BadStore,
     Busy,
     Damaged,
-    EngineError,
     FileEntry,
+    InstallFolderMissing,
+    LibraryMissing,
     NoSpace,
     SourceChanged,
     UnsafePath,
@@ -316,6 +318,223 @@ def test_file_changed_between_chunks_is_not_read_as_the_old_one(small, entries):
     assert on_disk(game) == data
 
 
+def verified_chunks(game):
+    return [
+        event["chunk"]
+        for event in Store(store_dir(game)).events()
+        if event["event"] == "verified"
+    ]
+
+
+def rewrite(path, body, mtime=OLD):
+    path.write_bytes(body)
+    os.utime(path, (mtime, mtime))
+
+
+@pytest.mark.parametrize("change", ["changed", "changed and put back", "removed"])
+def test_file_changed_while_it_is_read(fake_game, entries, change):
+    body = content(1, 3 * MB)
+    game = fake_game({"a.pak": (body, OLD)})
+    target = game.install_dir / "a.pak"
+    calls = []
+
+    def meddle(done, total):
+        calls.append(done)
+        if len(calls) == 1:
+            with open(target, "r+b") as file:
+                file.seek(2 * MB)
+                file.write(b"B" * MB)
+            if change == "removed":
+                target.unlink()
+        elif len(calls) == 3 and change == "changed and put back":
+            rewrite(target, body)
+
+    with pytest.raises(SourceChanged, match="a.pak"):
+        run(game, entries(game), progress=meddle, chunk_size=4 * MB)
+
+    assert len(calls) == 3
+    assert verified_chunks(game) == []
+    assert sorted(os.listdir(store_dir(game))) == ["journal.jsonl", "manifest.json"]
+    if change == "changed and put back":
+        assert resume(game).completed
+        assert recoverable(game) == {"a.pak": body}
+
+
+def test_file_swapped_as_it_is_opened(small, entries, monkeypatch, tmp_path):
+    """The file that is checked must be the file that is read.
+
+    Swapping the whole folder leaves no trace on the real file itself.
+    """
+    game, data = small
+    folder = game.install_dir / "data"
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "b.pak").write_bytes(b"B" * len(data["data/b.pak"]))
+
+    def swapping_open(path, *args, **kwargs):
+        if os.fspath(path) != str(folder / "b.pak"):
+            return open(path, *args, **kwargs)
+        folder.rename(tmp_path / "aside")
+        other.rename(folder)
+        file = open(path, *args, **kwargs)
+        folder.rename(other)
+        (tmp_path / "aside").rename(folder)
+        return file
+
+    monkeypatch.setattr(pack_module, "open", swapping_open, raising=False)
+    with pytest.raises(SourceChanged):
+        run(game, entries(game, "data/b.pak"))
+    assert verified_chunks(game) == []
+    assert on_disk(game) == data
+
+
+@pytest.mark.parametrize("same_run", [True, False])
+def test_file_swapped_between_its_chunks(fake_game, entries, same_run):
+    """Same size and time, other bytes: chunks must never mix the two."""
+    new = content(2, 128 * KB)
+    game = fake_game({"a.pak": (content(1, 128 * KB), OLD)})
+    checks = []
+
+    def swap_at_second_check():
+        checks.append(1)
+        if len(checks) == 2:
+            rewrite(game.install_dir / "a.pak", new)
+            return not same_run
+        return False
+
+    with pytest.raises(SourceChanged):
+        run(game, entries(game), should_stop=swap_at_second_check)
+        resume(game)
+
+    assert verified_chunks(game) == ["00000.lz4"]
+    assert on_disk(game) == {"a.pak": new}
+
+
+def test_remade_chunk_must_match_the_later_ones(fake_game, entries):
+    """An interrupted restore dropped the first chunk; then the file changed."""
+    new = content(2, 128 * KB)[::-1]
+    game = fake_game({"a.pak": (content(1, 128 * KB), OLD)})
+    run(game, entries(game))
+    Store(store_dir(game)).append({"event": "dropped", "chunk": "00000.lz4"})
+    rewrite(game.install_dir / "a.pak", new)
+
+    with pytest.raises(SourceChanged):
+        resume(game)
+
+    assert list(Store(store_dir(game)).verified()) == ["00001.lz4"]
+    assert on_disk(game) == {"a.pak": new}
+
+
+def test_file_that_does_not_match_its_good_chunks_is_kept(small, entries):
+    """A restore gave the file back, then something changed it unseen."""
+    game, data = small
+    run(game, entries(game, "a.pak"))
+    target = game.install_dir / "a.pak"
+    rewrite(target, b"B" * len(data["a.pak"]))
+    with pytest.raises(SourceChanged, match="a.pak"):
+        resume(game)
+    assert target.exists()
+
+    rewrite(target, data["a.pak"])
+    assert resume(game).completed
+    assert not target.exists()
+
+
+def test_file_swapped_just_before_deletion_is_kept(small, entries, monkeypatch):
+    game, data = small
+    target = game.install_dir / "a.pak"
+    real = Store.append
+
+    def swap_after_verified(store, event):
+        real(store, event)
+        if event["event"] == "verified":
+            rewrite(target, b"B" * len(data["a.pak"]))
+
+    monkeypatch.setattr(Store, "append", swap_after_verified)
+    with pytest.raises(SourceChanged, match="a.pak"):
+        run(game, entries(game, "a.pak"))
+    assert target.read_bytes() == b"B" * len(data["a.pak"])
+
+
+def test_file_touched_after_the_last_comparison_is_kept(
+    small, entries, monkeypatch
+):
+    game, data = small
+    target = game.install_dir / "a.pak"
+    real = pack_module._Packer._check_good_pieces
+
+    def then_touch(packer, file):
+        real(packer, file)
+        if Store(store_dir(game)).verified():
+            rewrite(target, b"B" * len(data["a.pak"]))
+
+    monkeypatch.setattr(pack_module._Packer, "_check_good_pieces", then_touch)
+    with pytest.raises(SourceChanged, match="a.pak"):
+        run(game, entries(game, "a.pak"))
+    assert target.read_bytes() == b"B" * len(data["a.pak"])
+
+
+def test_chunks_of_earlier_runs_are_compared_one_at_a_time(small, entries):
+    """So that a stop does not have to wait for a whole big file."""
+    game, data = small
+    path = "data/deep/split.pak"
+    run(game, entries(game, path), should_stop=stop_after(1))
+    rewrite(game.install_dir / path, data[path][::-1])
+    with pytest.raises(SourceChanged):
+        resume(game, stop_after(1))
+
+
+def test_event_with_too_few_hashes_vouches_for_nothing(small, entries):
+    game, data = small
+    run(game, entries(game, "a.pak", "data/b.pak"))
+    store = Store(store_dir(game))
+    event = store.verified()["00000.lz4"]
+    store.append({**event, "piece_hashes": event["piece_hashes"][:1]})
+    rewrite(game.install_dir / "a.pak", data["a.pak"])
+    with pytest.raises(Damaged):
+        resume(game)
+    assert (game.install_dir / "a.pak").exists()
+
+
+def test_harmless_change_of_attributes_does_not_stop_a_split_file(small, entries):
+    game, data = small
+    split = game.install_dir / "data/deep/split.pak"
+    run(game, entries(game, "data/deep/split.pak"), should_stop=stop_after(1))
+    split.chmod(0o600)
+    assert resume(game).completed
+    assert recoverable(game) == data
+
+
+def test_a_chunk_lost_before_the_end_is_not_success(small, entries):
+    game, _ = small
+    lost = Store(store_dir(game)).chunk_path("00000.lz4")
+
+    def lose(done, total):
+        if done == total and lost.exists():
+            lost.unlink()
+
+    with pytest.raises(Damaged) as caught:
+        run(game, entries(game, "data/deep/split.pak"), progress=lose)
+
+    assert caught.value.chunk == "00000.lz4"
+    assert "done" not in names(game)
+    assert (game.install_dir / "data/deep/split.pak").exists()
+
+
+def test_a_file_that_comes_back_before_the_end_is_not_success(small, entries):
+    game, data = small
+    target = game.install_dir / "-c 'q\" é.pak"
+
+    def reinstall(done, total):
+        if done == total:
+            target.write_bytes(b"from Steam")
+
+    with pytest.raises(SourceChanged):
+        run(game, entries(game), progress=reinstall)
+    assert "done" not in names(game)
+    assert target.read_bytes() == b"from Steam"
+
+
 def full_disk(*args, **kwargs):
     raise OSError(errno.ENOSPC, "No space left on device")
 
@@ -534,13 +753,36 @@ def test_folder_replaced_by_a_symlink_during_the_job(small, entries, tmp_path):
     assert (moved / "b.pak").read_bytes() == data["data/b.pak"]
 
 
-def test_requests_that_make_no_sense_create_no_store(small, entries):
+def test_bad_input_names_the_file_and_creates_no_store(small, entries):
     game, _ = small
     (game.install_dir / "empty.pak").write_bytes(b"")
-    for files in ([], entries(game, "empty.pak"), entries(game, "a.pak", "a.pak")):
-        with pytest.raises(EngineError):
-            run(game, files)
+    for files, options, message in (
+        ([], {}, "no files"),
+        (entries(game, "a.pak", "empty.pak"), {}, "empty.pak"),
+        (entries(game, "a.pak", "data/b.pak", "a.pak"), {}, "a.pak"),
+        (entries(game, "a.pak"), {"chunk_size": 0}, "chunk size"),
+    ):
+        with pytest.raises(BadInput, match=message) as caught:
+            run(game, files, **options)
+        assert isinstance(caught.value, ValueError)
         assert not store_dir(game).exists()
+
+
+def test_missing_library_and_folder_are_told_apart(small, entries):
+    game, _ = small
+    listed = entries(game)
+    jobs = (lambda: run(game, listed), lambda: resume(game))
+
+    game.install_dir.rename(game.library / "aside")
+    for job in jobs:
+        with pytest.raises(InstallFolderMissing):
+            job()
+
+    game.library.rename(game.library.with_name("card taken out"))
+    for job in jobs:
+        with pytest.raises(LibraryMissing):
+            job()
+    assert not game.library.exists()
 
 
 def test_missing_tool_creates_no_store(small, entries, monkeypatch):

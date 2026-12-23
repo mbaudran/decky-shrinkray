@@ -29,9 +29,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Iterator, Optional, Union
 
-from .manifest import check_manifest, is_count
+from .manifest import CHUNK_NAME, check_manifest, is_count
 from .methods import Method, decompress
-from .model import BadStore, Busy, Damaged, Game, NoSpace, ToolFailed
+from .model import (
+    BadStore,
+    Busy,
+    Damaged,
+    Game,
+    LibraryMissing,
+    NoSpace,
+    ToolFailed,
+)
 from .paths import clean_parts, fsync_folder, install_folder, resolve_inside
 
 MANIFEST = "manifest.json"
@@ -79,7 +87,7 @@ class Store:
             path = self.path.with_name(self.path.name + ".lock")
             fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
         except FileNotFoundError as error:
-            raise BadStore("the Steam library is not available") from error
+            raise LibraryMissing("the Steam library is not available") from error
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -89,16 +97,19 @@ class Store:
         finally:
             os.close(fd)
 
-    def open_job(self, game: Game) -> OpenJob:
+    def open_job(self, game: Game, folder_may_be_missing: bool = False) -> OpenJob:
         """Start or continue a job: tidy up, check, and read the state.
 
         A killed worker may have written a line or a name without flushing it.
         All of it is flushed here, so what the job reads and then relies on to
         delete files cannot be undone by a power cut.
+
+        With folder_may_be_missing, the job's folder may not exist. The caller
+        then has to make it.
         """
+        folder = install_folder(game, folder_may_be_missing)
         self.clean()
         manifest = self.read_manifest()
-        folder = install_folder(game)
         if (manifest["appid"], manifest["install_dir"]) != (game.appid, folder.name):
             raise BadStore("the store belongs to another game")
         clean_parts(folder, manifest)
@@ -195,16 +206,22 @@ class Store:
         """Map each chunk whose latest event is "verified" to that event."""
         verified = {}
         for event in self.events():
+            if event["event"] not in ("verified", "dropped"):
+                continue
+            chunk = event.get("chunk")
+            sound = isinstance(chunk, str) and CHUNK_NAME.fullmatch(chunk)
             if event["event"] == "verified":
-                if not (
-                    isinstance(event.get("chunk"), str)
+                sound = (
+                    sound
                     and isinstance(event.get("piece_hashes"), list)
                     and is_count(event.get("compressed_size"))
-                ):
-                    raise BadStore("the journal has a damaged verified event")
-                verified[event["chunk"]] = event
-            elif event["event"] == "dropped":
-                verified.pop(event.get("chunk"), None)
+                )
+            if not sound:
+                raise BadStore(f"the journal has a damaged {event['event']} event")
+            if event["event"] == "verified":
+                verified[chunk] = event
+            else:
+                verified.pop(chunk, None)
         return verified
 
     # Chunks
@@ -278,10 +295,14 @@ class Store:
                 if TEMPORARY_NAME.fullmatch(name):
                     os.unlink(self.path / name)
         trash = re.compile(re.escape(self.path.name) + r"\.trash-[0-9a-f]{16}")
+        parent = self.path.parent
         with suppress(FileNotFoundError):
-            for name in os.listdir(self.path.parent):
-                if trash.fullmatch(name):
-                    shutil.rmtree(self.path.parent / name, ignore_errors=True)
+            found = [name for name in os.listdir(parent) if trash.fullmatch(name)]
+            if found:
+                # Or a power cut could bring back the old name, half emptied.
+                fsync_folder(parent)
+            for name in found:
+                shutil.rmtree(parent / name, ignore_errors=True)
 
     def remove(self) -> None:
         """Remove the whole store. It stops being one in a single step."""
