@@ -156,8 +156,7 @@ def test_pack_replaces_originals_and_leaves_the_rest(fake_game, entries, method_
     # The tail of big.pak has no room for one.pak, which is not split.
     assert len(chunks) == 5
     assert names(game) == [
-        "started", "verified", "verified", "verified", "verified", "deleted",
-        "verified", "deleted", "done",
+        "started", "verified", "verified", "verified", "verified", "verified", "done",
     ]  # fmt: skip
     assert store.events()[0]["job"] == store.events()[-1]["job"] == "pack"
 
@@ -174,6 +173,8 @@ def test_manifest_records_the_originals(small, entries):
         for f in manifest["files"]
     ]
     assert recorded == listed
+    pieces = [piece for file in manifest["files"] for piece in file["pieces"]]
+    assert {tuple(piece) for piece in pieces} == {("chunk", "offset", "length")}
     assert str(game.library) not in (store_dir(game) / "manifest.json").read_text()
 
 
@@ -220,8 +221,9 @@ def test_every_step_is_on_disk_before_the_deletion(small, entries, monkeypatch):
         "fsync folder",
         "fsync journal.jsonl",
         "unlink a.pak",
-        "fsync journal.jsonl",
+        "fsync journal.jsonl",  # done
     ]
+    assert len(steps) == chunk + 5
 
 
 def test_split_file_is_deleted_only_after_its_last_piece(small, entries):
@@ -661,7 +663,7 @@ def test_full_disk_while_compressing(small, entries, monkeypatch):
     assert recoverable(game) == data
 
 
-@pytest.mark.parametrize("event", ["started", "verified", "deleted", "done"])
+@pytest.mark.parametrize("event", ["started", "verified", "done"])
 def test_full_disk_while_writing_the_journal(small, entries, monkeypatch, event):
     game, data = small
     real = os.fsync

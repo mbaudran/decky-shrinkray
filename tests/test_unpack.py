@@ -50,8 +50,9 @@ from shrinkray_engine.model import (
 )
 from shrinkray_engine.pack import continue_pack
 from shrinkray_engine.paths import PART_NAME, part_path
+from shrinkray_engine.space import space_needed
 from shrinkray_engine.store import Store, store_dir
-from shrinkray_engine.unpack import space_needed, unpack
+from shrinkray_engine.unpack import unpack
 
 GB = 1 << 30
 SPLIT = "data/deep/split.pak"
@@ -156,17 +157,10 @@ def test_journal_tells_what_happened(packed, monkeypatch):
     def dropped(number):
         return {"event": "dropped", "chunk": f"0000{number}.lz4"}
 
-    def back(path):
-        return {"event": "restored", "path": path}
-
     assert seen[before:] == [
         {"event": "started", "job": "unpack"},
-        back(QUOTED),
         dropped(0),
-        back("a.pak"),
-        back("data/b.pak"),
         dropped(1),
-        back(SPLIT),
         dropped(2),
         dropped(3),
         dropped(4),
@@ -224,8 +218,7 @@ def test_every_step_is_on_disk_before_the_deletion(packed, monkeypatch):
         "link part split.pak",
         "unlink part",
         "fsync folder",
-        "fsync journal",  # restored
-        "fsync journal",  # dropped
+        "fsync journal",
         "unlink 00002.lz4",
         "fsync journal",
         "unlink 00003.lz4",
@@ -444,17 +437,17 @@ def test_file_that_appears_during_the_job_is_not_replaced(packed):
 def test_chunk_is_kept_if_a_file_is_lost_again(packed, monkeypatch, change):
     game, data, _ = packed
     target = game.install_dir / "a.pak"
-    real = Store.append
+    real = os.link
 
-    def meddle(store, event):
-        real(store, event)
-        if event == {"event": "restored", "path": "data/b.pak"}:
+    def meddle(part, published):
+        real(part, published)
+        if published.name == "b.pak":
             target.unlink()
             if change == "replaced":
                 target.write_bytes(b"new")
 
     with monkeypatch.context() as patch:
-        patch.setattr(Store, "append", meddle)
+        patch.setattr(os, "link", meddle)
         with pytest.raises(SourceChanged, match="a.pak"):
             restore(game)
     assert "00001.lz4" in chunks_of(game)
@@ -824,7 +817,7 @@ def test_chunk_that_also_starts_a_later_file_is_kept(fake_game):
                     "mode": 0o644,
                     "mtime_ns": OLD,
                     "pieces": [
-                        dict(chunk=chunk, offset=offset, length=length, sha256=None)
+                        dict(chunk=chunk, offset=offset, length=length)
                         for chunk, offset, length in places
                     ],
                 }
@@ -1134,7 +1127,7 @@ def test_full_disk_while_restoring(packed, monkeypatch, step, code):
     assert_restored(game, data, before)
 
 
-@pytest.mark.parametrize("event", ["started", "restored", "dropped", "done"])
+@pytest.mark.parametrize("event", ["started", "dropped", "done"])
 def test_full_disk_while_writing_the_journal(packed, monkeypatch, event):
     game, data, before = packed
     real = Store.append

@@ -29,7 +29,7 @@ from shrinkray_engine.paths import (
     part_path,
     resolve_inside,
 )
-from shrinkray_engine.store import Store, missing_files, store_dir
+from shrinkray_engine.store import Store, check_missing_files, store_dir
 
 VERIFIED = {
     "event": "verified",
@@ -41,7 +41,7 @@ DROPPED = {"event": "dropped", "chunk": "00000.zst"}
 
 
 def piece(chunk, offset, length):
-    return {"chunk": chunk, "offset": offset, "length": length, "sha256": None}
+    return {"chunk": chunk, "offset": offset, "length": length}
 
 
 def one_file(path="a.bin", size=10):
@@ -189,6 +189,13 @@ def test_unreadable_or_missing_manifest(filled, tmp_path):
         filled.read_manifest()
     with pytest.raises(BadStore):
         Store(tmp_path / "nothing").read_manifest()
+
+
+def test_manifest_with_the_empty_hashes_of_before_is_readable(store):
+    old = manifest_with()
+    old["files"][0]["pieces"][0]["sha256"] = None
+    write_raw_manifest(store, old)
+    assert store.read_manifest() == old
 
 
 def test_failed_manifest_write_keeps_the_old_one(filled, monkeypatch):
@@ -375,18 +382,17 @@ def test_chunk_pieces_gives_the_place_in_each_file():
     assert [tuple(p) for p in chunks["00001.zst"]] == [(big, 20, 5), (small, 0, 7)]
 
 
-def test_missing_files_must_be_in_good_chunks(filled, tmp_path):
+def test_files_that_are_missing_must_be_in_good_chunks(filled, tmp_path):
     game_folder = tmp_path / "game"
     game_folder.mkdir()
     manifest = filled.read_manifest()
     with pytest.raises(Damaged):
-        missing_files(filled, manifest, game_folder, {})
+        check_missing_files(filled, manifest, game_folder, {})
 
     filled.chunk_path("00000.zst").write_bytes(b"abc")
-    verified = {"00000.zst": VERIFIED}
-    assert missing_files(filled, manifest, game_folder, verified) == manifest["files"]
+    check_missing_files(filled, manifest, game_folder, {"00000.zst": VERIFIED})
     (game_folder / "a.bin").write_bytes(b"x")
-    assert missing_files(filled, manifest, game_folder, {}) == []
+    check_missing_files(filled, manifest, game_folder, {})
 
 
 # Lock

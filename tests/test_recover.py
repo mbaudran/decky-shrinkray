@@ -282,6 +282,51 @@ def test_line_that_is_replaced_while_inspect_reads(  # noqa: F811
     assert state(game) is State.PACKED
 
 
+def test_inspect_waits_a_moment_before_it_looks_again(  # noqa: F811
+    packed, monkeypatch
+):
+    game, *_ = packed
+    waits = []
+    monkeypatch.setattr(recover.time, "sleep", waits.append)
+    assert state(game) is State.PACKED
+    assert waits == []
+    damage_journal(b"{")(Store(store_dir(game)))
+    with pytest.raises(BadStore):
+        state(game)
+    assert waits == [0.05, 0.05]
+
+
+@pytest.mark.parametrize("finish", [resume, undo])
+@pytest.mark.parametrize("job", ["pack", "unpack"])
+def test_journal_with_the_events_of_before_is_readable(  # noqa: F811
+    packed, monkeypatch, job, finish
+):
+    """Older versions also noted each file that they deleted or restored."""
+    game, data, before = packed
+    store = Store(store_dir(game))
+    lines = []
+    for event in store.events():
+        lines.append(event)
+        if event["event"] == "verified":
+            lines.append({"event": "deleted", "path": SPLIT})
+    text = "".join(json.dumps(line) + "\n" for line in lines)
+    (store.path / "journal.jsonl").write_text(text)
+    assert state(game) is State.PACKED
+    assert restore(game, stop_after(2)) is False
+    for path in ("a.pak", "data/b.pak"):
+        store.append({"event": "restored", "path": path})
+    assert state(game) is State.RESTORING
+    if job == "pack":
+        assert undo(game, stop_after(1)) is False
+        store.append({"event": "deleted", "path": QUOTED})
+        assert state(game) is State.PACKING
+    assert finish(game) is True
+    if (finish is resume) == (job == "pack"):
+        assert_packed(game, data)
+    else:
+        assert_normal(game, data, before)
+
+
 def lose_chunks_and_start(store):
     for chunk in store.path.glob("*.lz4"):
         chunk.unlink()

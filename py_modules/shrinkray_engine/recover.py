@@ -20,13 +20,15 @@ resume only removes the store, whatever became of the game since.
 """
 
 import os
+import time
 from contextlib import suppress
 from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+from .control import OnKept, Progress, ShouldStop
 from .model import BadStore, Game, LibraryMissing, UndoImpossible, UnsafePath
-from .pack import Progress, ShouldStop, continue_locked_pack
+from .pack import continue_locked_pack
 from .paths import install_folder, is_original, resolve_inside
 from .store import (
     JOURNAL,
@@ -36,11 +38,12 @@ from .store import (
     full_disk_as_no_space,
     store_dir,
 )
-from .unpack import OnKept, unpack_locked
+from .unpack import unpack_locked
 
 # How often to look at a store that seems damaged, as another worker may have
 # been writing to it at that moment.
 LOOKS = 3
+LOOK_DELAY = 0.05  # seconds in between
 
 
 class State(Enum):
@@ -66,6 +69,7 @@ def inspect(game_dir: Path) -> State:
                 return State.UNAVAILABLE
             if look == LOOKS:
                 raise
+            time.sleep(LOOK_DELAY)
             continue
         # Last, because a card can be taken out while this reads.
         return state if store.has_library() else State.UNAVAILABLE

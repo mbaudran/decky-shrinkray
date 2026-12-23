@@ -327,14 +327,14 @@ class Store:
         shutil.rmtree(trash, ignore_errors=True)
 
 
-def missing_files(store: Store, manifest: dict, folder: Path, verified: dict) -> list:
-    """The manifest's files that are not in the game's folder.
+def check_missing_files(
+    store: Store, manifest: dict, folder: Path, verified: dict
+) -> None:
+    """Raise Damaged if a file is neither in the game's folder nor in good chunks.
 
-    Raises Damaged if one of them cannot be given back from good chunks. A pack
-    must call this before it deletes anything. A restore does not: it gives
-    back what it can, and keeps the chunks of the rest.
+    A pack must call this before it deletes anything. A restore does not: it
+    gives back what it can, and keeps the chunks of the rest.
     """
-    missing = []
     for file in manifest["files"]:
         try:
             os.lstat(resolve_inside(folder, file["path"]))
@@ -342,8 +342,6 @@ def missing_files(store: Store, manifest: dict, folder: Path, verified: dict) ->
             for piece in file["pieces"]:
                 if not store.is_good(piece["chunk"], verified):
                     raise Damaged(piece["chunk"]) from None
-            missing.append(file)
-    return missing
 
 
 def _end_of_last_line(journal: BinaryIO) -> int:

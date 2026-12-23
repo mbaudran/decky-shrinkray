@@ -8,7 +8,7 @@ moment. For each chunk, in this order:
 3. rename it, and flush the folder
 4. decompress it and compare every piece with the hash of the original
 5. journal "verified"
-6. delete each original whose chunks are now all good, and journal "deleted"
+6. delete each original whose chunks are now all good
 
 Before steps 2 and 6, the files must still be the ones that were read, in this
 chunk and in every other chunk that holds a part of them.
@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
+from .control import Progress, ShouldStop
 from .manifest import VERSION, Piece, chunk_pieces, file_places
 from .methods import BLOCK, METHODS, Method, compress, find_tool
 from .model import (
@@ -53,15 +54,13 @@ from .paths import (
 from .store import (
     MANIFEST,
     Store,
+    check_missing_files,
     full_disk_as_no_space,
-    missing_files,
     store_dir,
 )
 
 CHUNK_SIZE = 512 * 1024 * 1024
 
-Progress = Callable[[int, int], None]
-ShouldStop = Callable[[], bool]
 OnRead = Optional[Callable[[int], None]]
 
 
@@ -202,7 +201,6 @@ def _plan(
                     "chunk": f"{number:05d}.{method.ext}",
                     "offset": used,
                     "length": length,
-                    "sha256": None,
                 }
             )
             used += length
@@ -278,7 +276,7 @@ class _Packer:
             event = self.verified.get(chunk)
             if event is not None and len(event["piece_hashes"]) != len(pieces):
                 raise Damaged(chunk)
-        missing_files(self.store, self.manifest, self.folder, self.verified)
+        check_missing_files(self.store, self.manifest, self.folder, self.verified)
         for file in self.manifest["files"]:
             self.originals.find(file)
 
@@ -458,7 +456,6 @@ class _Packer:
         if self.originals.find(file) != found:
             raise SourceChanged(f"{file['path']} changed during the job")
         os.unlink(resolve_inside(self.folder, file["path"]))
-        self.store.append({"event": "deleted", "path": file["path"]})
 
 
 class _Originals:

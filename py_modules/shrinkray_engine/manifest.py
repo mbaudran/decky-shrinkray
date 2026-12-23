@@ -1,8 +1,7 @@
 """What a manifest says: which files were compressed, and where each byte is.
 
-A piece's offset is its place in the chunk. Its sha256 is None: it is not
-known yet when the manifest is written, and is recorded in the chunk's
-verified event.
+A piece's offset is its place in the chunk. Its hash is not known yet when the
+manifest is written, so it is recorded in the chunk's verified event.
 """
 
 import re

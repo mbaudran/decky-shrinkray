@@ -19,8 +19,7 @@ turn a Conflict into a kept file. Then, for each chunk, in this order:
    every piece against the hash of the original
 3. once a file is complete, set its mode and mtime, flush it, give it its real
    name without replacing anything, and flush the folder
-4. journal "restored" for each of these files
-5. for each chunk whose files are now all back, journal "dropped", then delete
+4. for each chunk whose files are now all back, journal "dropped", then delete
 
 When no chunk is left, it journals "done" and removes the store. A damaged
 chunk only holds back the files in it: the others are restored, then Damaged is
@@ -35,8 +34,9 @@ import stat
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
+from .control import OnKept, Progress, ShouldStop
 from .manifest import Piece, chunk_pieces, file_places
 from .methods import BLOCK, METHODS, find_tool
 from .model import (
@@ -57,7 +57,6 @@ from .paths import (
     resolve_inside,
 )
 from .space import bad_chunks, sort_out, space_for
-from .space import space_needed as space_needed  # for callers of this module
 from .store import Store, full_disk_as_no_space, store_dir
 
 LINKS_UNSUPPORTED = (
@@ -67,10 +66,6 @@ LINKS_UNSUPPORTED = (
     errno.ENOSYS,
     errno.EMLINK,
 )
-
-Progress = Callable[[int, int], None]
-ShouldStop = Callable[[], bool]
-OnKept = Callable[[str], None]
 
 
 @full_disk_as_no_space()
@@ -410,7 +405,6 @@ class _Unpacker:
                 self.back[path] = identity(os.fstat(fd))
             finally:
                 os.close(fd)
-        self.store.append({"event": "restored", "path": path})
         self._advance(file["size"])
 
     def _read(self, chunk: str) -> None:
@@ -475,7 +469,6 @@ class _Unpacker:
         fsync_folder(target.parent)
         self.back[path] = identity(os.fstat(part.fd))
         os.close(self.parts.pop(path).fd)
-        self.store.append({"event": "restored", "path": path})
 
     def _advance(self, count: int) -> None:
         self.done += count
