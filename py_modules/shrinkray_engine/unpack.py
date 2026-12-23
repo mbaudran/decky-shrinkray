@@ -13,7 +13,8 @@ there may be:
 Only a file that is back lets go of its chunks. So nothing the job deletes can
 turn a Conflict into a kept file. Then, for each chunk, in this order:
 
-1. accept the files that are already there: correct mode and mtime, flush them
+1. accept the files that are already there: flush them, then correct mode and
+   mtime, which make a file count as the original, and flush again
 2. write each missing file under a temporary name beside its place, checking
    every piece against the hash of the original
 3. once a file is complete, set its mode and mtime, flush it, give it its real
@@ -48,18 +49,18 @@ from .model import (
     SourceChanged,
     UnsafePath,
 )
-from .pack import CHUNK_SIZE
 from .paths import (
     discard,
+    flush_folders,
     fsync_folder,
     identity,
     is_original,
     part_path,
     resolve_inside,
 )
+from .space import bad_chunks, sort_out, space_for
+from .space import space_needed as space_needed  # for callers of this module
 from .store import Store, full_disk_as_no_space, store_dir
-
-FREE_SPACE_MARGIN = 1 << 30
 
 LINKS_UNSUPPORTED = (
     errno.EPERM,
@@ -72,73 +73,6 @@ LINKS_UNSUPPORTED = (
 Progress = Callable[[int, int], None]
 ShouldStop = Callable[[], bool]
 OnKept = Callable[[str], None]
-
-
-def space_needed(store: Store) -> int:
-    """The free bytes a restore of this store needs, given what is left to do.
-
-    That is what the missing files will take beyond their chunks, room for the
-    largest file and its chunks to exist side by side, and a margin. Files that
-    can't be restored don't count. It is 0 if there is nothing to write.
-    """
-    manifest = store.read_manifest()
-    folder = store.path.parent.parent / "common" / manifest["install_dir"]
-    verified = store.verified()
-    missing = []
-    for file in manifest["files"]:
-        try:
-            os.lstat(resolve_inside(folder, file["path"]))
-        except FileNotFoundError:
-            missing.append(file)
-    bad = _bad_chunks(store, chunk_pieces(manifest), verified)
-    return _space_for(manifest, *_sort_out(missing, bad), verified)
-
-
-def _bad_chunks(store: Store, chunks: dict, verified: dict) -> set:
-    """The chunks that can be seen not to give anything back."""
-    return {
-        chunk
-        for chunk, pieces in chunks.items()
-        if not store.is_good(chunk, verified)
-        or len(verified[chunk]["piece_hashes"]) != len(pieces)
-    }
-
-
-def _sort_out(missing: list, bad: set) -> tuple:
-    """Split missing files into those to restore and those in bad chunks."""
-    to_restore, lost = [], []
-    for file in missing:
-        is_lost = any(piece["chunk"] in bad for piece in file["pieces"])
-        (lost if is_lost else to_restore).append(file)
-    return to_restore, lost
-
-
-def _space_for(manifest: dict, to_restore: list, lost: list, verified: dict) -> int:
-    if not to_restore:
-        return 0
-    wanted = {file["path"] for file in to_restore}
-    stays = {piece["chunk"] for file in lost for piece in file["pieces"]}
-    grown = 0
-    for chunk, pieces in chunk_pieces(manifest).items():
-        all_bytes = sum(piece.length for piece in pieces)
-        to_write = sum(p.length for p in pieces if p.file["path"] in wanted)
-        if to_write == 0:
-            continue
-        growth = to_write
-        if chunk not in stays:
-            growth -= verified[chunk]["compressed_size"]
-        if to_write < all_bytes:
-            # It may free more than it gives back, but perhaps only at the end.
-            growth = max(growth, 0)
-        grown += growth
-    largest = max(
-        sum(
-            verified[chunk]["compressed_size"]
-            for chunk in {piece["chunk"] for piece in file["pieces"]}
-        )
-        for file in to_restore
-    )
-    return grown + max(CHUNK_SIZE, largest) + FREE_SPACE_MARGIN
 
 
 @full_disk_as_no_space()
@@ -224,13 +158,19 @@ class _Unpacker:
         self.lost = set()  # paths of missing files that can't be given back
         self.back = {}  # path -> identity of a file that is safely in place
         self.parts = {}  # path -> _Part
+        self.flushed = set()  # folders whose names are known to be on disk
 
     def run(self, on_kept: Optional[OnKept]) -> None:
         self._check_start()
         self.store.append({"event": "started", "job": "unpack"})
         # First of all, because without this folder a pack can't continue.
         self._make_folders(self.folder)
-        self._flush_folders()
+        # A killed run, or Steam, may have made a folder or named a file without
+        # flushing it. A chunk may be deleted on the strength of that name.
+        try:
+            self.flushed |= flush_folders(self.folder, self.manifest)
+        except UnsafePath as error:
+            raise SourceChanged("a folder was replaced during the job") from error
         # A pack refuses files with another mtime. So these don't wait for the
         # turn of their chunk, nor for a stop: after this, the job can be undone.
         for file in self.touched:
@@ -245,8 +185,8 @@ class _Unpacker:
             self._bring_back(chunk)
             waiting.append(chunk)
             waiting = [chunk for chunk in waiting if not self._drop_if_done(chunk)]
-        if self.lost:
-            self._raise_damaged()
+        if waiting:
+            raise self._damaged(waiting)
         self.store.append({"event": "done", "job": "unpack"})
         self.store.remove()
 
@@ -268,14 +208,14 @@ class _Unpacker:
 
     def _check_start(self) -> None:
         """Look at everything before changing anything."""
-        self.bad = _bad_chunks(self.store, self.chunks, self.verified)
+        self.bad = bad_chunks(self.store, self.chunks, self.verified)
         missing = self._find_files()
-        to_restore, lost = _sort_out(missing, self.bad)
+        to_restore, lost = sort_out(missing, self.bad)
         self.lost = {file["path"] for file in lost}
         if not to_restore:
             return
         find_tool(self.method.tool, self.bin_dir)
-        needed = _space_for(self.manifest, to_restore, lost, self.verified)
+        needed = space_for(self.manifest, to_restore, lost, self.verified)
         free = shutil.disk_usage(self.store.path).free
         if free < needed:
             raise NoSpace(f"{needed} bytes must be free, but only {free} are")
@@ -367,24 +307,11 @@ class _Unpacker:
             try:
                 os.mkdir(current)
             except FileExistsError:
-                continue
+                # Whoever made it may not have flushed its name.
+                if current in self.flushed:
+                    continue
             fsync_folder(parent)
-
-    def _flush_folders(self) -> None:
-        """Flush every folder above the files that are there.
-
-        A killed run, or Steam, may have made a folder or named a file without
-        flushing it. A chunk may be deleted on the strength of that name.
-        """
-        folders = {self.folder.parent, self.folder}
-        for file in self.manifest["files"]:
-            parent = self._target(file).parent
-            while parent not in folders:
-                folders.add(parent)
-                parent = parent.parent
-        for folder in folders:
-            if folder.is_dir():
-                fsync_folder(folder)
+            self.flushed.add(current)
 
     def _target(self, file: dict) -> Path:
         try:
@@ -422,19 +349,21 @@ class _Unpacker:
                     if path in self.parts:
                         self._discard_part(path)
 
-    def _raise_damaged(self) -> None:
+    def _damaged(self, waiting: list) -> Damaged:
+        """The error for chunks that must stay, with the files they wait for."""
         chunks = [
             chunk
-            for chunk, pieces in self.chunks.items()
+            for chunk in waiting
             if chunk in self.bad
-            and any(piece.file["path"] in self.lost for piece in pieces)
+            and any(piece.file["path"] in self.lost for piece in self.chunks[chunk])
         ]
         files = [
             file["path"]
             for file in self.manifest["files"]
-            if file["path"] in self.lost
+            if file["path"] not in self.back
         ]
-        raise Damaged(chunks[0], chunks, files)
+        chunks = chunks or waiting
+        return Damaged(chunks[0], chunks, files)
 
     def _keep(self, file: dict) -> None:
         """Leave a file as it is, and let go of what is left of its original."""
@@ -462,11 +391,18 @@ class _Unpacker:
                 info = os.fstat(fd)
                 if identity(info) != self.found[path]:
                     raise SourceChanged(f"{path} changed during the job")
-                if stat.S_IMODE(info.st_mode) != stat.S_IMODE(file["mode"]):
-                    os.fchmod(fd, stat.S_IMODE(file["mode"]))
-                if info.st_mtime_ns != file["mtime_ns"]:
-                    os.utime(fd, ns=(info.st_atime_ns, file["mtime_ns"]))
+                # Its content first. With the original's mtime it is trusted
+                # without looking, so a power cut must not find it hollow.
                 os.fsync(fd)
+                mode = stat.S_IMODE(file["mode"])
+                has_mode = stat.S_IMODE(info.st_mode) == mode
+                has_mtime = info.st_mtime_ns == file["mtime_ns"]
+                if not has_mode:
+                    os.fchmod(fd, mode)
+                if not has_mtime:
+                    os.utime(fd, ns=(info.st_atime_ns, file["mtime_ns"]))
+                if not (has_mode and has_mtime):
+                    os.fsync(fd)
                 self.back[path] = identity(os.fstat(fd))
             finally:
                 os.close(fd)

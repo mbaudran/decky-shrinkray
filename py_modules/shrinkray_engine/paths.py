@@ -132,6 +132,23 @@ def game_parents(folder: Path, manifest: dict) -> list:
     return [parent for parent in parents if parent.is_dir()]
 
 
+def flush_folders(folder: Path, manifest: dict) -> set:
+    """Flush every existing folder from steamapps/common to the files' own.
+
+    Returns these folders. Raises UnsafePath if one was replaced.
+    """
+    folders = {folder.parent, folder}
+    for file in manifest["files"]:
+        parent = resolve_inside(folder, file["path"]).parent
+        while parent not in folders:
+            folders.add(parent)
+            parent = parent.parent
+    existing = {path for path in folders if path.is_dir()}
+    for path in existing:
+        fsync_folder(path)
+    return existing
+
+
 def clean_parts(folder: Path, manifest: dict) -> None:
     """Remove what a killed restore left half-written among the game's files."""
     for parent in game_parents(folder, manifest):

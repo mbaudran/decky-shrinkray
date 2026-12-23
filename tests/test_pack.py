@@ -425,6 +425,29 @@ def test_remade_chunk_must_match_the_later_ones(fake_game, entries):
     assert on_disk(game) == {"a.pak": new}
 
 
+def test_file_swapped_after_the_later_chunks_were_compared(
+    fake_game, entries, monkeypatch
+):
+    new = content(2, 128 * KB)[::-1]
+    game = fake_game({"a.pak": (content(1, 128 * KB), OLD)})
+    run(game, entries(game))
+    Store(store_dir(game)).append({"event": "dropped", "chunk": "00000.lz4"})
+    rewrite(game.install_dir / "a.pak", content(1, 128 * KB))
+    real = pack_module._Packer._compare_other_chunks
+
+    def then_swap(packer, *args):
+        result = real(packer, *args)
+        rewrite(game.install_dir / "a.pak", new)
+        return result
+
+    monkeypatch.setattr(pack_module._Packer, "_compare_other_chunks", then_swap)
+    with pytest.raises(SourceChanged):
+        resume(game)
+
+    assert list(Store(store_dir(game)).verified()) == ["00001.lz4"]
+    assert on_disk(game) == {"a.pak": new}
+
+
 def test_file_that_does_not_match_its_good_chunks_is_kept(small, entries):
     """A restore gave the file back, then something changed it unseen."""
     game, data = small
@@ -482,6 +505,87 @@ def test_chunks_of_earlier_runs_are_compared_one_at_a_time(small, entries):
     rewrite(game.install_dir / path, data[path][::-1])
     with pytest.raises(SourceChanged):
         resume(game, stop_after(1))
+
+
+@pytest.mark.parametrize("first_dropped", [False, True])
+def test_big_file_given_back_is_hashed_one_chunk_at_a_time(
+    small, entries, monkeypatch, first_dropped
+):
+    """An undone restore must notice a stop between the chunks of a file."""
+    game, data = small
+    path = "data/deep/split.pak"
+    run(game, entries(game, path))
+    rewrite(game.install_dir / path, data[path])
+    if first_dropped:
+        Store(store_dir(game)).append({"event": "dropped", "chunk": "00000.lz4"})
+    offsets = []
+    real = pack_module._Originals.read
+
+    def noting(originals, piece):
+        offsets.append(piece.file_offset)
+        yield from real(originals, piece)
+
+    monkeypatch.setattr(pack_module._Originals, "read", noting)
+    for checks in (1, 2):
+        offsets.clear()
+        assert not resume(game, stop_after(checks)).completed
+        assert len(offsets) == (checks - 1 if first_dropped else checks)
+    assert on_disk(game) == data
+    steps = []
+    offsets.clear()
+    result = continue_pack(game, None, lambda *step: steps.append(step), never)
+    assert result.completed
+    assert steps == sorted(steps) and steps[-1] == (150 * KB, 150 * KB)
+    assert sorted(offsets) == [0, 64 * KB, 128 * KB]
+    assert recoverable(game) == data
+
+
+def test_progress_moves_while_a_chunk_is_checked_again(fake_game, entries):
+    body = content(1, 4 * MB)
+    game = fake_game({"a.pak": (body, OLD)})
+    run(game, entries(game), chunk_size=4 * MB)
+    rewrite(game.install_dir / "a.pak", body)
+    steps = []
+    continue_pack(game, None, lambda *step: steps.append(step), never)
+    assert steps == sorted(steps) and steps[-1] == (4 * MB, 4 * MB)
+    assert len(set(steps)) >= 8  # four blocks hashed, four decoded
+
+
+def test_progress_never_goes_back_when_a_chunk_is_made_again(fake_game, entries):
+    body = content(1, 4 * MB)
+    game = fake_game({"a.pak": (body, OLD)})
+    run(game, entries(game), chunk_size=4 * MB)
+    rewrite(game.install_dir / "a.pak", body)
+    chunk = Store(store_dir(game)).chunk_path("00000.lz4")
+    chunk.write_bytes(b"x" * chunk.stat().st_size)
+    steps = []
+    assert continue_pack(game, None, lambda *step: steps.append(step), never)
+    assert steps == sorted(steps) and steps[-1] == (4 * MB, 4 * MB)
+    assert recoverable(game) == {"a.pak": body}
+
+
+def test_a_piece_of_a_missing_file_never_matches(small, entries):
+    game, _ = small
+    run(game, entries(game, "a.pak"))
+    pieces = chunk_pieces(Store(store_dir(game)).read_manifest())["00000.lz4"]
+    originals = pack_module._Originals(game.install_dir)
+    with pytest.raises(SourceChanged, match="gone"):
+        originals.check(pieces[0], "0" * 64)
+
+
+def test_file_that_comes_back_to_an_unchecked_chunk_is_kept(small, entries):
+    """Its first chunks were passed while it was gone, so not checked."""
+    game, data = small
+    path = "data/deep/split.pak"
+    run(game, entries(game, path))
+
+    def come_back(done, total):
+        if done == 128 * KB:
+            rewrite(game.install_dir / path, data[path])
+
+    with pytest.raises(SourceChanged, match="split.pak"):
+        continue_pack(game, None, come_back, never)
+    assert on_disk(game) == data
 
 
 def test_event_with_too_few_hashes_vouches_for_nothing(small, entries):

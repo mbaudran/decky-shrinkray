@@ -12,6 +12,11 @@ moment. For each chunk, in this order:
 
 Before steps 2 and 6, the files must still be the ones that were read, in this
 chunk and in every other chunk that holds a part of them.
+
+"verified" from an earlier run is not enough to delete a file: the chunk may
+have been damaged since. If files of such a chunk are there, it is decompressed
+and compared again first. If it is damaged, it is made again when all its files
+are there. Otherwise the job stops, and the chunk stays.
 """
 
 import hashlib
@@ -37,6 +42,7 @@ from .model import (
 )
 from .paths import (
     discard,
+    flush_folders,
     fsync_folder,
     game_parents,
     identity,
@@ -56,6 +62,7 @@ CHUNK_SIZE = 512 * 1024 * 1024
 
 Progress = Callable[[int, int], None]
 ShouldStop = Callable[[], bool]
+OnRead = Optional[Callable[[int], None]]
 
 
 @dataclass(frozen=True)
@@ -226,6 +233,8 @@ class _Packer:
         self.chunks = chunk_pieces(job.manifest)
         self.total = sum(file["size"] for file in job.manifest["files"])
         self.places = file_places(self.chunks)
+        self.checked = set()  # chunks that were decompressed in this run
+        self.shown = 0  # the progress told so far
 
     def run(self, should_stop: ShouldStop) -> PackResult:
         self._check_start()
@@ -234,15 +243,18 @@ class _Packer:
         for chunk, pieces in self.chunks.items():
             if should_stop():
                 return PackResult(False, original, compressed)
-            if self.store.is_good(chunk, self.verified):
-                self._check_present(chunk)
-            else:
+            if not self._is_sound(chunk, original):
+                if not self._compare_other_chunks(chunk, should_stop):
+                    return PackResult(False, original, compressed)
                 self._make_chunk(chunk, original)
             original += sum(piece.length for piece in pieces)
             compressed += self.verified[chunk]["compressed_size"]
-            self.progress(original, self.total)
+            self._show(original)
             for piece in pieces:
-                self._delete_if_packed(piece.file)
+                # Only at a file's last chunk, so that each chunk of a big
+                # file is compared in its own turn, and stops are noticed.
+                if self.places[piece.file["path"]][-1][0] == chunk:
+                    self._delete_if_packed(piece.file)
         self._check_end()
         for parent in game_parents(self.folder, self.manifest):
             fsync_folder(parent)
@@ -268,12 +280,91 @@ class _Packer:
             if self.originals.find(file) is not None:
                 raise SourceChanged(f"{file['path']} came back during the job")
 
-    def _check_present(self, chunk: str) -> None:
-        """Compare a chunk from an earlier run with the files still there."""
+    def _show(self, done: int) -> None:
+        """Tell the progress. It stands still while something is done again."""
+        self.shown = max(self.shown, done)
+        self.progress(self.shown, self.total)
+
+    def _decompress(self, chunk: str, hashes: list) -> Iterator[bytes]:
+        """Read a chunk from the drive. Raises Damaged on any difference."""
+        _forget_cached(self.store.chunk_path(chunk))
+        lengths = [piece.length for piece in self.chunks[chunk]]
+        for _, block in self.store.read_chunk(
+            chunk, lengths, hashes, self.method, self.bin_dir
+        ):
+            yield block
+
+    def _is_sound(self, chunk: str, done_before: int) -> bool:
+        """Whether a chunk from an earlier run can stay as it is.
+
+        If files of it are there, they must match it, and it is decompressed
+        again before anything relies on it. A damaged chunk can only be made
+        again if all its files are there. Otherwise this raises Damaged.
+        """
+        if not self.store.is_good(chunk, self.verified):
+            return False
+        pieces = self.chunks[chunk]
         hashes = self.verified[chunk]["piece_hashes"]
-        for piece, sha256 in zip(self.chunks[chunk], hashes):
-            if self.originals.find(piece.file) is not None:
-                self.originals.check(piece, sha256)
+        there = [
+            (piece, sha256)
+            for piece, sha256 in zip(pieces, hashes)
+            if self.originals.find(piece.file) is not None
+        ]
+        if not there:
+            return True
+        size = sum(piece.length for piece in pieces)
+        work = size + sum(piece.length for piece, _ in there)
+        worked = 0
+
+        def advance(count: int) -> None:
+            nonlocal worked
+            worked += count
+            self._show(done_before + size * worked // work)
+
+        for piece, sha256 in there:
+            self.originals.check(piece, sha256, advance)
+        try:
+            for block in self._decompress(chunk, hashes):
+                advance(len(block))
+        except Damaged:
+            if len(there) < len(pieces):
+                raise
+            # This may be a passing error, and the chunk the only copy that is
+            # on disk for sure. So the files must be, before it is dropped.
+            self._flush_originals(pieces)
+            return False
+        self.checked.add(chunk)
+        return True
+
+    def _flush_originals(self, pieces: list) -> None:
+        for piece in pieces:
+            path = resolve_inside(self.folder, piece.file["path"])
+            with open(path, "rb") as original:
+                os.fsync(original.fileno())
+        flush_folders(self.folder, self.manifest)
+
+    def _compare_other_chunks(self, chunk: str, should_stop: ShouldStop) -> bool:
+        """Compare a chunk's files with their pieces in other good chunks.
+
+        Making the chunk needs this. It can take long for a big file, so it is
+        done here, piece by piece. Returns False if the job was stopped.
+        """
+        for piece in self.chunks[chunk]:
+            for other, number, part in self.places[piece.file["path"]]:
+                if (
+                    other == chunk
+                    or not self.store.is_good(other, self.verified)
+                    or self.originals.was_read(part)
+                ):
+                    continue
+                if should_stop():
+                    return False
+                self.originals.check(
+                    part,
+                    self.verified[other]["piece_hashes"][number],
+                    lambda count: self._show(self.shown),
+                )
+        return True
 
     def _check_good_pieces(self, file: dict) -> None:
         """Raise SourceChanged unless a file matches what good chunks hold of it."""
@@ -296,6 +387,7 @@ class _Packer:
             for piece in pieces:
                 self.originals.check_unchanged(piece)
             if chunk in self.verified:
+                self._compare_with_old(chunk, hashes)
                 # From here on, the old event must not vouch for the new file.
                 self.store.append({"event": "dropped", "chunk": chunk})
                 del self.verified[chunk]
@@ -311,17 +403,22 @@ class _Packer:
         }
         try:
             fsync_folder(self.store.path)
-            _forget_cached(path)
-            lengths = [piece.length for piece in pieces]
-            for _ in self.store.read_chunk(
-                chunk, lengths, hashes, self.method, self.bin_dir
-            ):
+            for _ in self._decompress(chunk, hashes):
                 pass
             self.store.append(event)
         except (EngineError, OSError):
             discard(path)
             raise
         self.verified[chunk] = event
+        self.checked.add(chunk)
+
+    def _compare_with_old(self, chunk: str, hashes: list) -> None:
+        """Raise SourceChanged unless a new chunk holds what the old one did."""
+        old = self.verified[chunk]["piece_hashes"]
+        for piece, new_hash, old_hash in zip(self.chunks[chunk], hashes, old):
+            if new_hash != old_hash:
+                path = piece.file["path"]
+                raise SourceChanged(f"{path} is not the file that was compressed")
 
     def _read_pieces(self, pieces: list, hashes: list, done: int) -> Iterator[bytes]:
         """Yield the pieces' bytes back to back, adding each one's hash to hashes."""
@@ -331,7 +428,7 @@ class _Packer:
                 digest.update(block)
                 yield block
                 done += len(block)
-                self.progress(done, self.total)
+                self._show(done)
             hashes.append(digest.hexdigest())
 
     def _delete_if_packed(self, file: dict) -> None:
@@ -344,6 +441,8 @@ class _Packer:
         found = self.originals.find(file)
         if found is None:
             return
+        if any(piece["chunk"] not in self.checked for piece in file["pieces"]):
+            raise SourceChanged(f"{file['path']} came back during the job")
         self._check_good_pieces(file)
         if self.originals.find(file) != found:
             raise SourceChanged(f"{file['path']} changed during the job")
@@ -402,14 +501,21 @@ class _Originals:
         if self.find(piece.file) != self.seen[path, piece.file_offset]:
             raise SourceChanged(f"{path} changed while it was read")
 
-    def check(self, piece: Piece, sha256: str) -> None:
+    def was_read(self, piece: Piece) -> bool:
+        """Whether this run read the piece from the file as it is now."""
+        seen = self.seen.get((piece.file["path"], piece.file_offset))
+        return seen is not None and seen == self.find(piece.file)
+
+    def check(self, piece: Piece, sha256: str, on_read: OnRead = None) -> None:
         """Raise SourceChanged unless the file holds the piece with this hash."""
         path = piece.file["path"]
-        if self.seen.get((path, piece.file_offset)) == self.find(piece.file):
+        if self.was_read(piece):
             return
         digest = hashlib.sha256()
         for block in self.read(piece):
             digest.update(block)
+            if on_read is not None:
+                on_read(len(block))
         self.check_unchanged(piece)
         if digest.hexdigest() != sha256:
             raise SourceChanged(f"{path} is not the file that was compressed")

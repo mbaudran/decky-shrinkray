@@ -31,6 +31,7 @@ from test_pack import (
 )
 
 from shrinkray_engine import pack as pack_module
+from shrinkray_engine import space as space_module
 from shrinkray_engine import store as store_module
 from shrinkray_engine import unpack as unpack_module
 from shrinkray_engine.manifest import chunk_pieces
@@ -47,6 +48,7 @@ from shrinkray_engine.model import (
     ToolMissing,
     UnsafePath,
 )
+from shrinkray_engine.pack import continue_pack
 from shrinkray_engine.paths import PART_NAME, part_path
 from shrinkray_engine.store import Store, store_dir
 from shrinkray_engine.unpack import space_needed, unpack
@@ -277,6 +279,33 @@ def test_identical_files_are_not_written_again(packed):
     assert_restored(game, data, before)
     for path, inode in inodes.items():
         assert os.stat(game.install_dir / path).st_ino == inode
+
+
+def test_content_is_on_disk_before_a_file_gets_the_originals_time(
+    packed, monkeypatch
+):
+    """Or a power cut could leave a file that looks right and holds nothing."""
+    game, data, _ = packed
+    target = game.install_dir / SPLIT
+    rewrite(target, data[SPLIT], OLD + 99)
+    target.chmod(0o600)
+    inode = target.stat().st_ino
+    log = []
+
+    def record(name):
+        real = getattr(os, name)
+
+        def wrapper(fd, *args, **kwargs):
+            real(fd, *args, **kwargs)
+            if isinstance(fd, int) and os.fstat(fd).st_ino == inode:
+                log.append(name)
+
+        monkeypatch.setattr(os, name, wrapper)
+
+    for name in ("fsync", "fchmod", "utime"):
+        record(name)
+    assert restore(game)
+    assert log == ["fsync", "fchmod", "utime", "fsync"]
 
 
 def test_original_with_another_mode_gets_its_mode_back(packed):
@@ -852,6 +881,211 @@ def test_event_with_too_few_hashes_vouches_for_nothing(packed):
     assert set(on_disk(game)) == {QUOTED, SPLIT}
 
 
+# Packing again on top of a damaged chunk
+
+
+def bring_back(game, data, before, *paths):
+    """Put files back as an unpack leaves them once it has accepted them."""
+    for path in paths:
+        target = game.install_dir / path
+        rewrite(target, data[path])
+        os.chmod(target, before[path][0])
+        os.utime(target, ns=(1, before[path][1]))
+
+
+def once_accepted(game, path):
+    """A should_stop for when a file has the original's time again."""
+    return lambda: (game.install_dir / path).stat().st_mtime < OLD + 99
+
+
+def assert_safe(game, data):
+    """Every file is there, or its chunks really decode to it."""
+    there = on_disk(game)
+    store = Store(store_dir(game))
+    verified = store.verified()
+    chunks = chunk_pieces(store.read_manifest())
+    for path, body in data.items():
+        if path in there:
+            assert there[path] == body
+            continue
+        for chunk, pieces in chunks.items():
+            if any(piece.file["path"] == path for piece in pieces):
+                for _ in store.read_chunk(
+                    chunk,
+                    [piece.length for piece in pieces],
+                    verified[chunk]["piece_hashes"],
+                    METHODS["fast"],
+                    None,
+                ):
+                    pass
+
+
+def test_damaged_chunk_is_made_again_before_its_files_are_deleted(packed):
+    game, data, before = packed
+    flip(Store(store_dir(game)).chunk_path("00001.lz4"))
+    with pytest.raises(Damaged):
+        restore(game)
+    for path in ("a.pak", "data/b.pak"):  # Steam's verify
+        rewrite(game.install_dir / path, data[path], OLD + 99)
+    assert restore(game, once_accepted(game, "data/b.pak")) is False
+    assert on_disk(game) == data
+
+    assert resume(game).completed
+
+    assert on_disk(game) == {}
+    assert_safe(game, data)
+    assert restore(game)
+    assert_restored(game, data, before)
+
+
+def test_nothing_is_deleted_on_the_strength_of_a_damaged_chunk(packed):
+    """b.pak is only in the chunk, so it can't be made again."""
+    game, data, before = packed
+    chunk = Store(store_dir(game)).chunk_path("00001.lz4")
+    flip(chunk)
+    bring_back(game, data, before, "a.pak", SPLIT)
+    damaged = chunk.read_bytes()
+    with pytest.raises(Damaged) as caught:
+        resume(game)
+    assert caught.value.chunk == "00001.lz4"
+    assert on_disk(game) == {path: data[path] for path in ("a.pak", SPLIT)}
+    assert chunk.read_bytes() == damaged
+    assert "dropped" not in names(game)
+
+
+@pytest.mark.parametrize("back", [["a.pak"], ["a.pak", "data/b.pak"]])
+def test_passing_read_error_while_packing_again(packed, monkeypatch, back):
+    game, data, before = packed
+    bring_back(game, data, before, *back)
+    real = store_module.decompress
+    failures = [1]
+
+    def failing_once(method, src, bin_dir):
+        if src.name == "00001.lz4" and failures:
+            failures.pop()
+            raise store_module.ToolFailed("bad read")
+        yield from real(method, src, bin_dir)
+
+    monkeypatch.setattr(store_module, "decompress", failing_once)
+    if len(back) == 1:
+        with pytest.raises(Damaged):
+            resume(game)
+        assert "dropped" not in names(game)
+        assert_safe(game, data)
+    assert resume(game).completed
+    assert not failures
+    assert on_disk(game) == {}
+    assert_safe(game, data)
+
+
+def test_damaged_part_of_a_big_file_is_made_again(packed):
+    game, data, before = packed
+    flip(Store(store_dir(game)).chunk_path("00003.lz4"))
+    bring_back(game, data, before, SPLIT)
+    steps = []
+    result = continue_pack(game, None, lambda *step: steps.append(step), never)
+    assert result.completed
+    assert steps == sorted(steps) and steps[-1][0] == steps[-1][1]
+    events = Store(store_dir(game)).events()
+    dropped = [event["chunk"] for event in events if event["event"] == "dropped"]
+    assert dropped == ["00003.lz4"]
+    assert_safe(game, data)
+    assert restore(game)
+    assert_restored(game, data, before)
+
+
+def test_originals_are_on_disk_before_their_chunk_is_dropped(packed, monkeypatch):
+    game, data, before = packed
+    flip(Store(store_dir(game)).chunk_path("00001.lz4"))
+    bring_back(game, data, before, "a.pak", "data/b.pak")
+    data_folder = game.install_dir / "data"
+    needed = {
+        path.stat().st_ino: path.name
+        for path in (
+            game.install_dir / "a.pak",
+            data_folder / "b.pak",
+            data_folder,
+            game.install_dir,
+            game.install_dir.parent,
+        )
+    }
+    real_fsync, real_append = os.fsync, Store.append
+    left = []
+
+    def note_fsync(fd):
+        real_fsync(fd)
+        needed.pop(os.fstat(fd).st_ino, None)
+
+    def note_append(store, event):
+        if event["event"] == "dropped":
+            left.append(dict(needed))
+        real_append(store, event)
+
+    monkeypatch.setattr(os, "fsync", note_fsync)
+    monkeypatch.setattr(Store, "append", note_append)
+    assert resume(game).completed
+    assert left == [{}]
+
+
+def test_making_a_chunk_again_never_turns_a_conflict_into_kept(packed):
+    game, data, before = packed
+    flip(Store(store_dir(game)).chunk_path("00001.lz4"))
+    bring_back(game, data, before, "a.pak")
+    rewrite(game.install_dir / "data/b.pak", FOREIGN)
+    events = names(game)
+    with pytest.raises(SourceChanged):
+        resume(game)
+    assert names(game) == events
+    with pytest.raises(Conflict) as caught:
+        restore(game)
+    assert caught.value.paths == ["data/b.pak"]
+
+
+def test_file_swapped_before_a_chunk_is_made_again(packed, monkeypatch):
+    """Same size and time. The old chunk may be good, and the only true copy."""
+    game, data, before = packed
+    bring_back(game, data, before, "a.pak", "data/b.pak")
+    fake = {**data, "a.pak": b"B" * len(data["a.pak"])}
+    real = store_module.decompress
+
+    def failing(method, src, bin_dir):
+        if src.name == "00001.lz4":
+            bring_back(game, fake, before, "a.pak")
+            raise store_module.ToolFailed("bad read")
+        yield from real(method, src, bin_dir)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "decompress", failing)
+        with pytest.raises(SourceChanged, match="a.pak"):
+            resume(game)
+    assert "dropped" not in names(game)
+    (game.install_dir / "a.pak").unlink()
+    assert restore(game)
+    assert_restored(game, data, before)
+
+
+def test_conflict_that_appears_while_a_chunk_is_checked_again(packed, monkeypatch):
+    game, data, before = packed
+    flip(Store(store_dir(game)).chunk_path("00001.lz4"))
+    bring_back(game, data, before, "a.pak", "data/b.pak")
+    target = game.install_dir / "data/b.pak"
+    real = store_module.decompress
+
+    def replaced_meanwhile(method, src, bin_dir):
+        if src.name == "00001.lz4":
+            rewrite(target, FOREIGN)
+        yield from real(method, src, bin_dir)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "decompress", replaced_meanwhile)
+        with pytest.raises(SourceChanged):
+            resume(game)
+    assert "dropped" not in names(game)
+    with pytest.raises(Conflict):
+        restore(game)
+    assert target.read_bytes() == FOREIGN
+
+
 # A full drive
 
 
@@ -919,7 +1153,7 @@ def test_space_needed_makes_room_for_a_file_larger_than_a_chunk(
     game, data, _ = packed
     sizes = sizes_of(game)
     split = sum(sizes[f"0000{number}.lz4"] for number in (2, 3, 4))
-    monkeypatch.setattr(unpack_module, "CHUNK_SIZE", split - 1)
+    monkeypatch.setattr(space_module, "CHUNK_SIZE", split - 1)
     assert space_needed(Store(store_dir(game))) == (
         sum(map(len, data.values())) - sum(sizes.values()) + split + GB
     )
@@ -1021,6 +1255,21 @@ def test_stopped_restore_is_undone(packed, chunks):
     assert_restored(game, data, before)
 
 
+def test_store_is_not_removed_while_a_file_is_waiting(packed, monkeypatch):
+    """Only a mistake in the engine could do that. It must cost nothing."""
+    game, data, _ = packed
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            unpack_module._Unpacker, "_finish_piece", lambda unpacker, piece: None
+        )
+        with pytest.raises(Damaged) as caught:
+            restore(game)
+    assert sorted(caught.value.files) == sorted(data)
+    assert len(chunks_of(game)) == 5
+    assert restore(game)
+    assert on_disk(game) == data
+
+
 def test_stop_while_comparing_a_large_file(packed):
     game, data, _ = packed
     rewrite(game.install_dir / SPLIT, data[SPLIT], OLD + 99)
@@ -1041,6 +1290,36 @@ def test_folders_that_are_gone_are_made_again(packed):
     game.install_dir.parent.rmdir()
     assert restore(game)
     assert_restored(game, data, before)
+
+
+def test_folder_made_by_someone_else_is_flushed_too(packed, monkeypatch):
+    """Steam may make a folder at the same moment, and not flush it."""
+    game, *_ = packed
+    shutil.rmtree(game.install_dir)
+    parents = {}
+    flushed = []
+    real_mkdir, real_fsync = os.mkdir, os.fsync
+
+    def beaten_to_it(path, *args):
+        real_mkdir(path, *args)
+        parents[os.fspath(path)] = os.stat(os.path.dirname(path)).st_ino
+        flushed.clear()
+        raise FileExistsError(errno.EEXIST, "exists")
+
+    def note(fd):
+        real_fsync(fd)
+        flushed.append(os.fstat(fd).st_ino)
+
+    def note_link(part, target, _real=os.link):
+        inode = parents.get(os.path.dirname(target))
+        assert inode is None or inode in flushed
+        _real(part, target)
+
+    monkeypatch.setattr(os, "mkdir", beaten_to_it)
+    monkeypatch.setattr(os, "fsync", note)
+    monkeypatch.setattr(os, "link", note_link)
+    assert restore(game)
+    assert len(parents) == 3
 
 
 def test_missing_library_is_left_alone(packed):
@@ -1273,7 +1552,10 @@ def test_killed_with_a_kept_file(quick_tools, packed, monkeypatch, tmp_path):
     assert moment > 60
 
 
-def test_killed_with_a_damaged_chunk(quick_tools, packed, monkeypatch, tmp_path):
+@pytest.mark.parametrize("finish", [restore, resume])
+def test_killed_with_a_damaged_chunk(
+    quick_tools, packed, monkeypatch, tmp_path, finish
+):
     game, data, before = packed
     flip(Store(store_dir(game)).chunk_path("00001.lz4"))
     lost = ["a.pak", "data/b.pak"]
@@ -1283,12 +1565,15 @@ def test_killed_with_a_damaged_chunk(quick_tools, packed, monkeypatch, tmp_path)
         restore(game)
 
     moments = every_moment(game, monkeypatch, tmp_path / "start", job, Damaged)
-    for moment, killed in moments:
+    for moment, _ in moments:
         assert "00001.lz4" in chunks_of(game), moment
+        assert_safe(game, others)
         with monkeypatch.context() as patch:
             kill_at(patch, moment % 29, RESTORE_STEPS)
             with suppress(Killed, Damaged):
-                job()
+                finish(game)
+        assert "00001.lz4" in chunks_of(game), moment
+        assert_safe(game, others)
         with pytest.raises(Damaged) as caught:
             job()
         assert (caught.value.chunks, caught.value.files) == (["00001.lz4"], lost)
@@ -1296,9 +1581,43 @@ def test_killed_with_a_damaged_chunk(quick_tools, packed, monkeypatch, tmp_path)
         assert chunks_of(game) == ["00001.lz4"]
         for path in lost:
             rewrite(game.install_dir / path, data[path], OLD + 99)
+        if finish is resume:
+            assert restore(game, once_accepted(game, "data/b.pak")) is False
+            assert resume(game).completed
+            assert on_disk(game) == {}
+            assert_safe(game, data)
         assert restore(game)
         assert_restored(game, data, before)
     assert moment > 60
+
+
+@pytest.mark.parametrize("finish", [restore, resume])
+def test_killed_while_packing_again_on_a_damaged_chunk(
+    quick_tools, packed, monkeypatch, tmp_path, finish
+):
+    game, data, before = packed
+    store = Store(store_dir(game))
+    flip(store.chunk_path("00001.lz4"))
+    flip(store.chunk_path("00003.lz4"))
+    bring_back(game, data, before, "a.pak", "data/b.pak", SPLIT)
+    moments = every_moment(
+        game, monkeypatch, tmp_path / "start", lambda: resume(game)
+    )
+    for moment, _ in moments:
+        assert_safe(game, data)
+        with monkeypatch.context() as patch:
+            kill_at(patch, moment % 29, RESTORE_STEPS)
+            with suppress(Killed):
+                finish(game)
+        if store.path.exists():
+            assert_safe(game, data)
+            if finish is resume:
+                assert resume(game).completed
+                assert on_disk(game) == {}
+                assert_safe(game, data)
+            assert restore(game)
+        assert_restored(game, data, before)
+    assert moment > 40
 
 
 def test_killed_with_a_conflict_that_appears(

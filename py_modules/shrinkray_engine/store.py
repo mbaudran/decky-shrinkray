@@ -318,8 +318,9 @@ class Store:
 def missing_files(store: Store, manifest: dict, folder: Path, verified: dict) -> list:
     """The manifest's files that are not in the game's folder.
 
-    Raises Damaged if one of them cannot be given back from good chunks. Both
-    jobs must call this before they delete anything.
+    Raises Damaged if one of them cannot be given back from good chunks. A pack
+    must call this before it deletes anything. A restore does not: it gives
+    back what it can, and keeps the chunks of the rest.
     """
     missing = []
     for file in manifest["files"]:
