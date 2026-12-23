@@ -1,0 +1,56 @@
+name: Engine tests
+
+on:
+  push:
+    branches: [main, engine]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }} on ${{ matrix.filesystem }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13", "3.14"]
+        # ext4 is what a Deck uses for games and microSD cards; btrfs is
+        # there because it writes to the drive in a different way.
+        filesystem: [ext4, btrfs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install the compression tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes zstd lz4 xz-utils btrfs-progs
+          python -m pip install pytest
+          zstd --version
+          lz4 --version
+          xz --version
+
+      - name: Make a ${{ matrix.filesystem }} drive for the tests
+        env:
+          FILESYSTEM: ${{ matrix.filesystem }}
+        run: |
+          truncate --size 8G "$RUNNER_TEMP/drive.img"
+          "mkfs.$FILESYSTEM" "$RUNNER_TEMP/drive.img"
+          sudo mkdir /mnt/games
+          sudo mount -o loop "$RUNNER_TEMP/drive.img" /mnt/games
+          sudo chown "$(id -u):$(id -g)" /mnt/games
+          test "$(findmnt --noheadings --output FSTYPE /mnt/games)" = "$FILESYSTEM"
+
+      - name: Run the tests
+        env:
+          SHRINKRAY_SEEDS: "400"
+        run: python -W error -m pytest -W error -ra --durations=10 --basetemp=/mnt/games/tests
