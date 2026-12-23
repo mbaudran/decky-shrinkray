@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Iterable, Iterator, Optional
 
+from .model import ToolFailed, ToolMissing
+
 BLOCK = 1 << 20
 STDERR_KEPT = 4096
 
@@ -31,14 +33,6 @@ REMOVED_VARIABLES = (
 # uses all threads by itself. lz4 and xz add a checksum without being asked.
 COMPRESS_OPTIONS = {"zstd": ("-T0", "--check"), "xz": ("-T0",), "lz4": ()}
 DECOMPRESS_OPTIONS = {"zstd": (), "xz": ("-T0",), "lz4": ()}
-
-
-class ToolMissing(Exception):
-    """A compression tool is neither installed nor bundled."""
-
-
-class ToolFailed(Exception):
-    """A compression tool stopped with an error."""
 
 
 @dataclass(frozen=True)
@@ -125,6 +119,9 @@ def decompress(
         method, bin_dir, "-d", *DECOMPRESS_OPTIONS.get(method.tool, ())
     )
     with open(src, "rb") as source:
+        if os.fstat(source.fileno()).st_size == 0:
+            # lz4 takes this for valid empty data. No tool ever writes it.
+            raise ToolFailed(f"{Path(src).name} is empty")
         with _running(method.tool, command, source) as (child, failure):
             while block := child.stdout.read(BLOCK):
                 yield block

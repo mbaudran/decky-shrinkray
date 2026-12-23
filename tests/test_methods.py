@@ -136,6 +136,14 @@ def test_damaged_chunk_is_noticed(method_id, damage, tmp_path, children):
 
 
 @pytest.mark.parametrize("method_id", METHOD_IDS)
+def test_empty_file_is_not_a_chunk(method_id, tmp_path, children):
+    src = tmp_path / "cut.chunk"
+    src.write_bytes(b"")
+    with pytest.raises(ToolFailed, match="empty"):
+        list(decompress(METHODS[method_id], src, None))
+
+
+@pytest.mark.parametrize("method_id", METHOD_IDS)
 def test_closing_the_iterator_early_ends_the_tool(method_id, tmp_path, children):
     method = METHODS[method_id]
     dest = tmp_path / "data.chunk"
