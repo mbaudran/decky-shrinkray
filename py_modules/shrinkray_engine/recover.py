@@ -16,7 +16,10 @@ undo. Until then, while it only looks, the old direction stands.
 
 A restore that was killed after its "done" is still RESTORING, because its
 store is there and would block a new compression. All files were back then, so
-resume only removes the store, whatever became of the game since.
+resume only tells which ones were kept and removes the store, whatever became of
+the game since.
+
+discard_archive is the way out when neither works.
 """
 
 import os
@@ -29,12 +32,19 @@ from typing import Optional
 from .control import OnKept, Progress, ShouldStop
 from .model import BadStore, Game, LibraryMissing, UndoImpossible, UnsafePath
 from .pack import continue_locked_pack
-from .paths import install_folder, is_original, resolve_inside
+from .paths import (
+    clean_all_parts,
+    install_folder,
+    is_original,
+    resolve_inside,
+)
 from .store import (
     JOURNAL,
     MANIFEST,
+    RESTORE_KIT,
     TEMPORARY_NAME,
     Store,
+    delete_trash,
     only_engine_errors,
     store_dir,
 )
@@ -99,6 +109,9 @@ def resume(
             return result.completed
         if state is State.RESTORING:
             if _only_store_is_left(store):
+                if on_kept is not None:
+                    for path in _kept_paths(store):
+                        on_kept(path)
                 store.remove()
                 return True
             return unpack_locked(
@@ -141,6 +154,43 @@ def undo(
         return True
 
 
+@only_engine_errors()
+def discard_archive(game: Game) -> None:
+    """Delete a game's compressed files, whatever state they are in.
+
+    WARNING: this can destroy the only copy of the game's data. Files that were
+    compressed and not yet restored are gone after it, and only a download can
+    bring them back. The engine never calls this. It is for a user who asked
+    for it and confirmed it, such as when an archive is damaged, or when a
+    Conflict is settled in favour of the files that are there.
+
+    The game's own files stay as they are. Only unfinished files of a restore
+    are removed. A damaged archive is not read, so it is no obstacle.
+    """
+    store = Store(store_dir(game))
+    if _was_never_used(store):
+        return
+    with store.lock():
+        # A symlink in place of the game's folder: no restore wrote behind it.
+        with suppress(UnsafePath):
+            clean_all_parts(install_folder(game, may_be_missing=True))
+        store.clean()
+        if os.path.lexists(store.path):
+            store.remove()
+
+
+@only_engine_errors()
+def clean_trash(library: Path) -> None:
+    """Delete what interrupted removals left in a library, for use at startup.
+
+    It never touches a store, and can run beside any job.
+    """
+    steamapps = Path(library) / "steamapps"
+    if not steamapps.is_dir():
+        raise LibraryMissing(f"the Steam library {library} is not available")
+    delete_trash(steamapps / ".shrinkray")
+
+
 def _look(store: Store) -> State:
     # The journal comes before the manifest. If a restore ends in between, the
     # manifest is gone. The other way round, only the journal would be, and
@@ -151,7 +201,9 @@ def _look(store: Store) -> State:
         names = os.listdir(store.path)
     except FileNotFoundError:
         return State.NONE
+    # The restore kit says nothing about the game.
     names = {name for name in names if not TEMPORARY_NAME.fullmatch(name)}
+    names.discard(RESTORE_KIT)
     if not names:
         return State.NONE
     try:
@@ -196,7 +248,10 @@ def _clean(store: Store) -> None:
     """Remove what a killed job left that holds no game data."""
     store.clean()
     with suppress(FileNotFoundError):
-        os.rmdir(store.path)
+        if RESTORE_KIT in os.listdir(store.path):
+            store.remove()
+        else:
+            os.rmdir(store.path)
 
 
 def _only_store_is_left(store: Store) -> bool:
@@ -209,19 +264,28 @@ def _only_store_is_left(store: Store) -> bool:
     return last == {"event": "done", "job": "unpack"} and not store.verified()
 
 
-def _kept_files(store: Store, game: Game) -> list:
-    """The files that this restore kept and a compression would refuse.
+def _kept_paths(store: Store) -> list:
+    """The files that restores have kept since the latest compression began.
 
     A compression only starts if every file is the original or in good chunks.
-    So what was kept before the latest one no longer matters. A file that is
-    not there is left to the compression, which knows what is missing.
+    So what was kept before the latest one no longer matters.
     """
-    kept = []
+    kept = {}  # each path once, in order
     for event in store.events():
         if event == {"event": "started", "job": "pack"}:
-            kept = []
+            kept = {}
         elif event["event"] == "kept":
-            kept.append(event.get("path"))
+            kept[event.get("path")] = None
+    return list(kept)
+
+
+def _kept_files(store: Store, game: Game) -> list:
+    """The kept files that a compression would refuse.
+
+    A file that is not there is left to the compression, which knows what is
+    missing.
+    """
+    kept = _kept_paths(store)
     folder = install_folder(game, may_be_missing=True)
     return [
         file["path"]

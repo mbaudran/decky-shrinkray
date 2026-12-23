@@ -6,6 +6,7 @@ Compressing, restoring and recovery all work through this.
         manifest.json    what was compressed; complete before the first chunk
         journal.jsonl    what happened since, one flushed JSON line per event
         00000.zst ...    chunks
+        restore-kit/     what restores the game without the plugin; no game data
         <token>.tmp      unfinished files, removed when the next job starts
     <library>/steamapps/.shrinkray/<appid>.lock
     <library>/steamapps/.shrinkray/<appid>.trash-<token>/
@@ -13,6 +14,10 @@ Compressing, restoring and recovery all work through this.
 The lock file is beside the store and is never removed. If it were inside,
 removing the store would let one worker hold the lock of a deleted file
 while a second one locks its replacement.
+
+The restore kit is written after "started" and before the first deletion, and
+again whenever a compression is continued. It may be there, whole or not, at any
+moment after that.
 """
 
 import errno
@@ -46,7 +51,9 @@ from .paths import clean_parts, fsync_folder, install_folder, resolve_inside
 
 MANIFEST = "manifest.json"
 JOURNAL = "journal.jsonl"
+RESTORE_KIT = "restore-kit"
 TEMPORARY_NAME = re.compile(r"[0-9a-f]{16}\.tmp")
+TRASH_NAME = re.compile(r"([0-9]+)\.trash-[0-9a-f]{16}")
 
 
 @contextmanager
@@ -323,15 +330,7 @@ class Store:
             for name in os.listdir(self.path):
                 if TEMPORARY_NAME.fullmatch(name):
                     os.unlink(self.path / name)
-        trash = re.compile(re.escape(self.path.name) + r"\.trash-[0-9a-f]{16}")
-        parent = self.path.parent
-        with suppress(FileNotFoundError):
-            found = [name for name in os.listdir(parent) if trash.fullmatch(name)]
-            if found:
-                # Or a power cut could bring back the old name, half emptied.
-                fsync_folder(parent)
-            for name in found:
-                shutil.rmtree(parent / name, ignore_errors=True)
+        delete_trash(self.path.parent, self.path.name)
 
     def remove(self) -> None:
         """Remove the whole store. It stops being one in a single step."""
@@ -341,6 +340,25 @@ class Store:
         os.rename(self.path, trash)
         fsync_folder(self.path.parent)
         shutil.rmtree(trash, ignore_errors=True)
+
+
+def delete_trash(stores: Path, appid: Optional[str] = None) -> None:
+    """Delete what is left of removed stores, of one game or of all.
+
+    This needs no lock. A store is only given such a name to be deleted, and no
+    live store ever has one.
+    """
+    try:
+        names = os.listdir(stores)
+    except FileNotFoundError:
+        return
+    matches = filter(None, map(TRASH_NAME.fullmatch, names))
+    found = [match[0] for match in matches if appid in (None, match[1])]
+    if found:
+        # Or a power cut could bring back the old name, half emptied.
+        fsync_folder(stores)
+    for name in found:
+        shutil.rmtree(stores / name, ignore_errors=True)
 
 
 def check_missing_files(

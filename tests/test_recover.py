@@ -39,18 +39,22 @@ from test_unpack import (
 
 from shrinkray_engine import recover
 from shrinkray_engine.model import (
+    AlreadyPacked,
     BadStore,
     Busy,
     Conflict,
     Damaged,
+    FileEntry,
     InstallFolderMissing,
     LibraryMissing,
     SourceChanged,
     UndoImpossible,
     UnsafePath,
 )
-from shrinkray_engine.recover import State, inspect
-from shrinkray_engine.store import Store, store_dir
+from shrinkray_engine.paths import part_path
+from shrinkray_engine.recover import State, clean_trash, discard_archive, inspect
+from shrinkray_engine.store import RESTORE_KIT, Store, store_dir
+from shrinkray_engine.unpack import unpack
 
 
 def state(game):
@@ -86,7 +90,7 @@ def assert_packed(game, data):
     assert on_disk(game) == {}
     assert recoverable(game) == data
     names = {"manifest.json", "journal.jsonl", *chunks_of(game)}
-    assert set(os.listdir(store_dir(game))) == names
+    assert set(os.listdir(store_dir(game))) - {RESTORE_KIT} == names
 
 
 def assert_normal(game, data, before):
@@ -160,6 +164,41 @@ def test_store_of_a_finished_restore_goes_whatever_became_of_the_game(  # noqa: 
     assert on_disk(game) == there
     assert not store_dir(game).exists()
     assert game.install_dir.exists() is (change == "updated")
+
+
+def test_kept_files_are_told_even_if_only_the_store_is_left(  # noqa: F811
+    packed, monkeypatch
+):
+    """The run that kept them may have been killed before anyone was told."""
+    game, data, _ = packed
+    make_uncovered(game)
+    assert restore(game, stop_after(1)) is False
+    finish_but_keep_the_store(game, monkeypatch)
+    kept = []
+
+    def tell(path):
+        assert store_dir(game).exists()
+        kept.append(path)
+
+    assert resume(game, on_kept=tell) is True
+    assert kept == [SPLIT]  # once, though two runs kept it
+    assert on_disk(game) == {**data, SPLIT: FOREIGN}
+    assert not store_dir(game).exists()
+
+
+def test_files_kept_before_the_latest_compression_are_not_told(  # noqa: F811
+    packed, monkeypatch
+):
+    game, data, _ = packed
+    make_uncovered(game)
+    assert restore(game, stop_after(1)) is False
+    rewrite(game.install_dir / SPLIT, data[SPLIT], OLD + 99)  # Steam's verify
+    assert resume(game, stop_after(3)) is False
+    assert undo(game) is True
+    finish_but_keep_the_store(game, monkeypatch)
+    kept = []
+    assert resume(game, on_kept=kept.append) is True
+    assert kept == []
 
 
 @pytest.mark.parametrize("chunks", [0, 2])
@@ -287,6 +326,7 @@ def test_inspect_waits_a_moment_before_it_looks_again(  # noqa: F811
 ):
     game, *_ = packed
     waits = []
+    monkeypatch.setattr(recover, "LOOK_DELAY", 0.05)
     monkeypatch.setattr(recover.time, "sleep", waits.append)
     assert state(game) is State.PACKED
     assert waits == []
@@ -731,6 +771,290 @@ def test_torn_line_is_as_if_it_was_never_written(  # noqa: F811
         assert_normal(game, data, before)
 
 
+# The restore kit
+
+
+def write_kit(store):
+    """Stands for the kit that is still to be built."""
+    kit = store.path / RESTORE_KIT
+    (kit / "engine").mkdir(parents=True, exist_ok=True)
+    (kit / "restore.sh").write_text("#!/bin/sh\n")
+    (kit / "engine" / "store.py").write_text("pass\n")
+
+
+@pytest.fixture
+def with_kit(monkeypatch):
+    """Have every compression write the kit once it has started."""
+    real = Store.append
+
+    def append(store, event):
+        real(store, event)
+        if event == {"event": "started", "job": "pack"}:
+            write_kit(store)
+
+    monkeypatch.setattr(Store, "append", append)
+
+
+def test_kit_goes_with_the_store(small, entries, with_kit):  # noqa: F811
+    game, data = small
+    before = attributes(game)
+    assert not run(game, entries(game), should_stop=stop_after(2)).completed
+    assert state(game) is State.PACKING
+    assert resume(game)
+    assert_packed(game, data)
+    assert (store_dir(game) / RESTORE_KIT / "restore.sh").exists()
+    with pytest.raises(AlreadyPacked):
+        run(game, entries(game) or [FileEntry("x", 1, 0o644, 1)])
+    assert undo(game)
+    assert_normal(game, data, before)
+
+
+@pytest.mark.parametrize("job", [resume, undo])
+@pytest.mark.parametrize("journal", ["none", "torn", "started"])
+def test_kit_is_accepted_beside_an_early_journal(  # noqa: F811
+    small, entries, job, journal
+):
+    game, data = small
+    before = attributes(game)
+    run(game, entries(game), should_stop=stop_after(0))
+    store = Store(store_dir(game))
+    if journal == "none":
+        (store.path / "journal.jsonl").unlink()
+    elif journal == "torn":
+        (store.path / "journal.jsonl").write_bytes(b'{"event": "sta')
+    write_kit(store)
+    assert state(game) is State.PACKING
+    assert job(game) is True
+    if job is resume:
+        assert_packed(game, data)
+    else:
+        assert_normal(game, data, before)
+
+
+@pytest.mark.parametrize("job", ["pack", "resume", "undo"])
+def test_kit_alone_is_no_store(small, entries, job):  # noqa: F811
+    """It holds nothing of the game."""
+    game, data = small
+    before = attributes(game)
+    store = Store(store_dir(game))
+    write_kit(store)
+    store.temporary().write_bytes(b"{")
+    assert state(game) is State.NONE
+    if job == "pack":
+        assert run(game, entries(game)).completed
+        assert_packed(game, data)
+    else:
+        assert {"resume": resume, "undo": undo}[job](game) is True
+        assert_normal(game, data, before)
+
+
+@pytest.mark.parametrize("leftover", ["journal.jsonl", "00000.lz4", "other"])
+def test_kit_does_not_hide_that_a_manifest_is_missing(  # noqa: F811
+    small, entries, leftover
+):
+    game, data = small
+    store = Store(store_dir(game))
+    write_kit(store)
+    (store.path / leftover).write_bytes(b"precious")
+    there = snapshot(game.library)
+    for job in (state, resume, undo, lambda game: run(game, entries(game))):
+        with pytest.raises(BadStore):
+            job(game)
+    there.pop(str(store.path.parent))  # it got the lock file
+    now = snapshot(game.library)
+    assert {path: now[path] for path in there} == there
+
+
+# Discarding
+
+
+def test_nothing_to_discard(small):  # noqa: F811
+    game, data = small
+    discard_archive(game)
+    assert not store_dir(game).parent.exists()
+    store_dir(game).parent.mkdir()
+    discard_archive(game)
+    assert on_disk(game) == data
+
+
+@pytest.mark.parametrize("start", ["packed", "half packed", "half restored"])
+def test_discarding_leaves_only_the_games_own_files(  # noqa: F811
+    small, entries, with_kit, start
+):
+    game, data = small
+    run(game, entries(game), should_stop=stop_after(2 if "half" in start else 9))
+    if start == "half restored":
+        resume(game)
+        restore(game, stop_after(2))
+    there = on_disk(game)
+    (game.install_dir / "data").mkdir(exist_ok=True)
+    for path in ("a.pak", "data/b.pak"):
+        part_path(game.install_dir / path).write_bytes(b"half")
+    store_dir(game).with_name("480.trash-0123456789abcdef").mkdir()
+    discard_archive(game)
+    assert state(game) is State.NONE
+    assert on_disk(game) == there
+    assert parts_of(game) == []
+    assert os.listdir(store_dir(game).parent) == ["480.lock"]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        damage_journal(b"{"),
+        lambda store: (store.path / "manifest.json").write_bytes(b"{"),
+        lambda store: (store.path / "manifest.json").unlink(),
+        set_in_manifest(lambda manifest: manifest.update(install_dir="../x")),
+        set_in_manifest(lambda manifest: manifest["files"][0].update(path="../x")),
+    ],
+)
+def test_damaged_store_can_be_discarded(packed, damage):  # noqa: F811
+    game, *_ = packed
+    damage(Store(store_dir(game)))
+    part = part_path(game.install_dir / "a.pak")
+    part.write_bytes(b"half")
+    with pytest.raises(BadStore):
+        state(game)
+    discard_archive(game)
+    assert state(game) is State.NONE
+    assert not store_dir(game).exists() and not part.exists()
+
+
+def test_store_of_a_removed_game_can_be_discarded(packed):  # noqa: F811
+    game, *_ = packed
+    shutil.rmtree(game.install_dir)
+    discard_archive(game)
+    assert state(game) is State.NONE
+    assert not game.install_dir.exists()
+
+
+def test_discarding_follows_no_symlink(packed, tmp_path):  # noqa: F811
+    game, *_ = packed
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    theirs = part_path(outside / "x")
+    theirs.write_bytes(b"theirs")
+    shutil.rmtree(game.install_dir / "data")
+    (game.install_dir / "data").symlink_to(outside)
+    discard_archive(game)
+    assert theirs.exists() and not store_dir(game).exists()
+
+    game.install_dir.rename(tmp_path / "aside")
+    game.install_dir.symlink_to(outside)
+    store_dir(game).mkdir()
+    discard_archive(game)
+    assert theirs.exists() and not store_dir(game).exists()
+
+
+def test_discarding_waits_for_nobody(packed):  # noqa: F811
+    game, *_ = packed
+    there = snapshot(game.library)
+    with Store(store_dir(game)).lock():
+        with pytest.raises(Busy):
+            discard_archive(game)
+    assert snapshot(game.library) == there
+    game.library.rename(game.library.with_name("card taken out"))
+    with pytest.raises(LibraryMissing):
+        discard_archive(game)
+
+
+def test_sigkill_while_discarding(  # noqa: F811
+    quick_tools, tiny, entries, tmp_path
+):
+    """Either the whole store is there, or none of it."""
+    game, data, _ = tiny
+    pack_tiny(game, entries)()
+    part_path(game.install_dir / "a.pak").write_bytes(b"half")
+    steamapps = game.library / "steamapps"
+    shutil.copytree(steamapps, tmp_path / "start")
+    killed, moment = True, 0
+    while killed:
+        killed = in_child(lambda: discard_archive(game), moment)
+        if store_dir(game).exists():
+            assert state(game) is State.PACKED
+            assert_whole(game, data, moment)
+        discard_archive(game)
+        assert os.listdir(store_dir(game).parent) == ["480.lock"]
+        shutil.rmtree(steamapps)
+        shutil.copytree(tmp_path / "start", steamapps)
+        moment += 1
+    assert moment > 5
+
+
+# Trash
+
+
+def test_clean_trash_removes_trash_and_nothing_else(packed):  # noqa: F811
+    game, data, _ = packed
+    folder = store_dir(game).parent
+    names = [f"{appid}.trash-0123456789abcdef" for appid in (480, 7, 99999)]
+    for name in names:
+        (folder / name / RESTORE_KIT).mkdir(parents=True)
+        (folder / name / "00000.lz4").write_bytes(b"x")
+    others = [
+        "481",
+        "480.trash",
+        "480.trash-",
+        "480.trash-0123456789abcde",
+        "480.trash-0123456789abcdef0",
+        "x480.trash-0123456789abcdef",
+        "481.trash-0123456789ABCDEF",
+        "480.trash-0123456789abcdef.bak",
+    ]
+    for name in others:
+        (folder / name).mkdir()
+    link = folder / "5.trash-0123456789abcdef"
+    link.symlink_to(store_dir(game))
+    clean_trash(game.library)
+    assert set(os.listdir(folder)) == {"480", "480.lock", link.name, *others}
+    assert_packed(game, data)
+
+
+def test_clean_trash_does_not_need_or_break_a_running_job(packed):  # noqa: F811
+    game, data, before = packed
+
+    def sweep(done, total):
+        clean_trash(game.library)
+
+    assert unpack(game, None, sweep, never)
+    assert_normal(game, data, before)
+
+
+def test_trash_is_deleted_only_once_its_name_is_on_disk(  # noqa: F811
+    packed, monkeypatch
+):
+    """Or a power cut could bring back a store with half of its chunks."""
+    game, *_ = packed
+    folder = store_dir(game).parent
+    store_dir(game).rename(folder / "480.trash-0123456789abcdef")
+    flushed = []
+    fsync, unlink = os.fsync, os.unlink
+
+    def note(fd):
+        fsync(fd)
+        flushed.append(os.fstat(fd).st_ino)
+
+    def check(path, **kwargs):
+        assert folder.stat().st_ino in flushed
+        unlink(path, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", note)
+    monkeypatch.setattr(os, "unlink", check)
+    clean_trash(game.library)
+    assert os.listdir(folder) == ["480.lock"]
+
+
+def test_clean_trash_without_stores_or_library(small):  # noqa: F811
+    game, _ = small
+    there = snapshot(game.library)
+    clean_trash(game.library)
+    assert snapshot(game.library) == there
+    game.library.rename(game.library.with_name("card taken out"))
+    with pytest.raises(LibraryMissing):
+        clean_trash(game.library)
+    assert not game.library.exists()
+
+
 # Real kills
 
 # The last ones also fall inside an append, and between a file's last touches.
@@ -890,6 +1214,16 @@ def test_sigkill_while_compressing(quick_tools, tiny, entries, tmp_path):  # noq
     allowed = {State.NONE, State.PACKING, State.PACKED}
     moments = check_kills(game, data, before, job, tmp_path / "start", allowed)
     assert moments > 80
+
+
+def test_sigkill_with_a_restore_kit(  # noqa: F811
+    quick_tools, tiny, entries, tmp_path, with_kit
+):
+    """Before, while and after it is written."""
+    game, data, before = tiny
+    job = pack_tiny(game, entries)
+    allowed = {State.NONE, State.PACKING, State.PACKED}
+    check_kills(game, data, before, job, tmp_path / "start", allowed, step=2)
 
 
 def test_sigkill_while_restoring(quick_tools, tiny, entries, tmp_path):  # noqa: F811

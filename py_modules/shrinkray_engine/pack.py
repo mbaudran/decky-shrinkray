@@ -54,6 +54,7 @@ from .paths import (
 )
 from .store import (
     MANIFEST,
+    RESTORE_KIT,
     Store,
     check_missing_files,
     only_engine_errors,
@@ -158,8 +159,8 @@ def _check_unused(store: Store) -> None:
     """Raise unless there is no store, or only the start of one.
 
     The manifest is complete before anything else is written. So a folder
-    without one, holding nothing but unfinished files, is from a crash before
-    any chunk, and can be used. With anything else in it, something other than
+    without one, holding nothing but unfinished files or a restore kit, has no
+    game data, and can be used. With anything else in it, something other than
     a crash took the manifest away, and what is left may be the only copy of
     the game's files: it is not touched.
     """
@@ -171,7 +172,7 @@ def _check_unused(store: Store) -> None:
     if MANIFEST in names:
         store.read_manifest()
         raise AlreadyPacked("this game already has compressed files")
-    if names:
+    if set(names) - {RESTORE_KIT}:
         raise BadStore("there are compressed files without a manifest")
 
 

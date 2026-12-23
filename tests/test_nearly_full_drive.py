@@ -3,7 +3,19 @@
 import shutil
 
 import pytest
-from test_pack import KB, MB, Killed, Usage, kill_at, never, on_disk, quiet, run
+from test_pack import (
+    KB,
+    MB,
+    OLD,
+    Killed,
+    Usage,
+    content,
+    kill_at,
+    never,
+    on_disk,
+    quiet,
+    run,
+)
 from test_pack import small  # noqa: F401
 from test_pack import stop_after
 from test_recover import state, undo
@@ -199,3 +211,51 @@ def test_too_little_space_is_still_noticed_before_anything_changes(
     drive.size += 1
     assert undo(game)
     assert on_disk(game) == data
+
+
+def test_split_file_is_given_back_first_if_it_was_packed_last(
+    fake_game, entries, monkeypatch
+):
+    """Room saved by the first file was used for the second, so it comes last."""
+    data = {
+        "a.pak": content(1, 60 * KB),
+        "split.pak": content(2, 150 * KB),
+        "z.pak": content(3, 60 * KB),
+    }
+    game = fake_game({path: (body, OLD) for path, body in data.items()})
+    before = attributes(game)
+    drive = Drive(game.library, 64 * KB + NOTES)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(0, 0, drive.free()))
+    # The ratio was estimated too low: the split file needs 75 KB by itself.
+    result = run(
+        game,
+        entries(game),
+        should_stop=stop_after(4),
+        progress=drive.watch,
+        expected_ratio=0.4,
+    )
+    assert not result.completed and set(on_disk(game)) == {"z.pak"}
+    assert recover.undo(game, None, drive.watch, never)
+    assert_restored(game, data, before)
+
+
+def test_chunks_that_only_have_to_go_are_deleted_first(
+    fake_game, entries, monkeypatch
+):
+    data = {
+        "a-split.pak": content(1, 150 * KB),
+        "y.pak": content(2, 60 * KB),
+        "z.pak": content(3, 60 * KB),
+    }
+    game = fake_game({path: (body, OLD) for path, body in data.items()})
+    before = attributes(game)
+    drive = Drive(game.library, 9 * GB)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(0, 0, drive.free()))
+    assert run(game, entries(game)).completed
+    assert undo(game, stop_after(3)) is False
+    assert undo(game, stop_after(2)) is False
+    assert set(on_disk(game)) == {"a-split.pak"}
+    assert len(chunks_of(game)) == 4  # two of the split file, whose rest is there
+    drive.size -= drive.free() - 30 * KB  # not enough for y or z
+    assert recover.undo(game, None, drive.watch, never)
+    assert_restored(game, data, before)

@@ -151,6 +151,13 @@ def flush_folders(folder: Path, manifest: dict) -> set:
     return existing
 
 
+def clean_all_parts(folder: Path) -> None:
+    """clean_parts without a manifest: look in every real folder of the game."""
+    for parent, _, names in os.walk(folder):
+        for name in filter(PART_NAME.fullmatch, names):
+            os.unlink(os.path.join(parent, name))
+
+
 def clean_parts(folder: Path, manifest: dict) -> None:
     """Remove what a killed restore left half-written among the game's files."""
     for parent in game_parents(folder, manifest):
