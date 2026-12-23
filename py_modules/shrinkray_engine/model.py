@@ -74,15 +74,13 @@ class Conflict(EngineError):
 
 
 class UndoImpossible(EngineError):
-    """A restore kept files that are not the originals, so it can't be undone.
-
-    It can still be finished.
-    """
+    """A restore kept files that a compression would refuse. It can be finished."""
 
     def __init__(self, paths: list):
         super().__init__(
-            "this restore can only be finished, not undone, because it kept "
-            f"files that differ from the originals: {', '.join(paths)}"
+            "this restore can't be undone, but it can be finished: it kept files "
+            "whose content or date is not the one that was compressed: "
+            f"{', '.join(paths)}"
         )
         self.paths = paths
 

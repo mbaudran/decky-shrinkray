@@ -96,14 +96,26 @@ def unpack(
     """
     store = Store(store_dir(game))
     with store.lock():
-        unpacker = _Unpacker(store, game, bin_dir, progress, should_stop)
-        try:
-            unpacker.run(on_kept)
-        except _Stopped:
-            return False
-        finally:
-            unpacker.discard_parts()
-        return True
+        return unpack_locked(store, game, bin_dir, progress, should_stop, on_kept)
+
+
+def unpack_locked(
+    store: Store,
+    game: Game,
+    bin_dir: Optional[Path],
+    progress: Progress,
+    should_stop: ShouldStop,
+    on_kept: Optional[OnKept] = None,
+) -> bool:
+    """unpack for a caller that already holds the store's lock."""
+    unpacker = _Unpacker(store, game, bin_dir, progress, should_stop)
+    try:
+        unpacker.run(on_kept)
+    except _Stopped:
+        return False
+    finally:
+        unpacker.discard_parts()
+    return True
 
 
 class _Stopped(Exception):

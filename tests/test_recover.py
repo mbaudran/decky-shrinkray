@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import shutil
 import signal
@@ -11,6 +12,7 @@ import pytest
 from test_pack import (
     KB,
     OLD,
+    Killed,
     content,
     never,
     on_disk,
@@ -40,10 +42,12 @@ from shrinkray_engine.model import (
     BadStore,
     Busy,
     Conflict,
+    Damaged,
     InstallFolderMissing,
     LibraryMissing,
     SourceChanged,
     UndoImpossible,
+    UnsafePath,
 )
 from shrinkray_engine.recover import State, inspect
 from shrinkray_engine.store import Store, store_dir
@@ -129,6 +133,73 @@ def test_restore_that_only_has_its_store_left(packed, monkeypatch):  # noqa: F81
     assert_normal(game, data, before)
 
 
+def finish_but_keep_the_store(game, monkeypatch):
+    """As if a restore was killed just before it removed the store."""
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "remove", lambda store: None)
+        assert restore(game)
+
+
+@pytest.mark.parametrize("change", ["uninstalled", "updated"])
+def test_store_of_a_finished_restore_goes_whatever_became_of_the_game(  # noqa: F811
+    packed, monkeypatch, change
+):
+    game, data, _ = packed
+    finish_but_keep_the_store(game, monkeypatch)
+    if change == "uninstalled":
+        shutil.rmtree(game.install_dir)
+        there = {}
+    else:
+        (game.install_dir / SPLIT).unlink()
+        rewrite(game.install_dir / SPLIT, FOREIGN)
+        there = {**data, SPLIT: FOREIGN}
+    kept = []
+    assert resume(game, on_kept=kept.append) is True
+    assert kept == []
+    assert state(game) is State.NONE
+    assert on_disk(game) == there
+    assert not store_dir(game).exists()
+    assert game.install_dir.exists() is (change == "updated")
+
+
+@pytest.mark.parametrize("chunks", [0, 2])
+def test_store_that_is_used_again_is_not_removed(  # noqa: F811
+    packed, monkeypatch, chunks
+):
+    game, data, _ = packed
+    finish_but_keep_the_store(game, monkeypatch)
+    assert undo(game, stop_after(chunks)) is False
+    assert state(game) is State.PACKING
+    assert resume(game) is True
+    assert_packed(game, data)
+    assert restore(game, stop_after(0)) is False
+    assert resume(game, stop_after(1)) is False
+    assert recoverable(game) == data
+    assert store_dir(game).exists()
+
+
+def test_store_with_trusted_chunks_is_never_just_removed(  # noqa: F811
+    packed
+):
+    """No kill leaves this. But the chunks may be the only copy."""
+    game, data, before = packed
+    Store(store_dir(game)).append({"event": "done", "job": "unpack"})
+    assert resume(game) is True
+    assert_normal(game, data, before)
+
+
+def test_store_of_an_unfinished_restore_is_never_just_removed(packed):  # noqa: F811
+    """Not even if no chunk is trusted: they may still hold missing files."""
+    game, *_ = packed
+    store = Store(store_dir(game))
+    for chunk in chunks_of(game):
+        store.append({"event": "dropped", "chunk": chunk})
+    store.append({"event": "started", "job": "unpack"})
+    with pytest.raises(Damaged):
+        resume(game)
+    assert len(chunks_of(game)) == 5
+
+
 def test_inspect_changes_nothing_and_needs_no_lock(packed):  # noqa: F811
     game, *_ = packed
     restore(game, stop_after(2))
@@ -211,10 +282,26 @@ def test_line_that_is_replaced_while_inspect_reads(  # noqa: F811
     assert state(game) is State.PACKED
 
 
+def lose_chunks_and_start(store):
+    for chunk in store.path.glob("*.lz4"):
+        chunk.unlink()
+    journal = store.path / "journal.jsonl"
+    journal.write_bytes(b'{"event": "deleted", "path": "a.pak"}\n')
+
+
 def damage_journal(line):
     def damage(store):
         with open(store.path / "journal.jsonl", "ab") as journal:
             journal.write(line + b"\n")
+
+    return damage
+
+
+def set_in_manifest(change):
+    def damage(store):
+        manifest = store.read_manifest()
+        change(manifest)
+        (store.path / "manifest.json").write_text(json.dumps(manifest))
 
     return damage
 
@@ -228,8 +315,20 @@ def damage_journal(line):
         damage_journal(b'{"event": "done", "job": "dance"}'),
         lambda store: (store.path / "manifest.json").write_bytes(b"{"),
         lambda store: (store.path / "manifest.json").unlink(),
+        set_in_manifest(lambda manifest: manifest.update(install_dir="../x")),
+        set_in_manifest(lambda manifest: manifest["files"][0].update(path="../x")),
+        lambda store: (store.path / "journal.jsonl").unlink(),
+        lambda store: (store.path / "journal.jsonl").write_bytes(
+            b'{"event": "verified", "chunk": "00000.lz4", '
+            b'"piece_hashes": [], "compressed_size": 1}\n'
+        ),
+        lose_chunks_and_start,
     ],
-    ids=["line", "verified", "started", "done", "manifest", "no manifest"],
+    ids=[
+        *("line", "verified", "started", "done", "manifest", "no manifest"),
+        *("install folder", "file path", "no journal", "no start"),
+        "no chunks and no start",
+    ],
 )
 def test_damaged_store_is_never_called_empty(packed, damage):  # noqa: F811
     game, *_ = packed
@@ -239,6 +338,20 @@ def test_damaged_store_is_never_called_empty(packed, damage):  # noqa: F811
         with pytest.raises(BadStore):
             look(game)
     assert snapshot(game.library) == there
+
+
+def test_unsafe_manifest_without_its_library_is_unavailable(  # noqa: F811
+    packed, monkeypatch
+):
+    game, *_ = packed
+
+    def unsafe(store):
+        if game.library.exists():
+            game.library.rename(game.library.with_name("card taken out"))
+        raise UnsafePath("../x")
+
+    monkeypatch.setattr(Store, "read_manifest", unsafe)
+    assert state(game) is State.UNAVAILABLE
 
 
 # The library is gone
@@ -304,22 +417,33 @@ def test_card_that_stops_answering_is_unavailable(  # noqa: F811
 # Nothing to do
 
 
-def test_job_that_begins_just_before_the_cleaning(  # noqa: F811
-    small, entries, monkeypatch
+@pytest.mark.parametrize("job", [resume, undo])
+@pytest.mark.parametrize("start", ["none", "half packed", "packed", "half restored"])
+def test_nobody_can_change_the_state_once_it_is_read(  # noqa: F811
+    small, entries, monkeypatch, job, start
 ):
-    game, data = small
-    store_dir(game).parent.mkdir()
+    """Or the job would run in a direction that is no longer right."""
+    game, _ = small
+    store = Store(store_dir(game))
+    if start == "none":
+        store.path.parent.mkdir()
+    else:
+        chunks = stop_after(2) if start == "half packed" else never
+        run(game, entries(game), should_stop=chunks)
+    if start == "half restored":
+        restore(game, stop_after(2))
+    looks = []
 
     def look(path):
-        found = inspect(path)
-        run(game, entries(game), should_stop=stop_after(2))
-        return found
+        looks.append(1)
+        with pytest.raises(Busy):
+            with store.lock():
+                pass
+        return inspect(path)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(recover, "inspect", look)
-        assert resume(game) is False
-    assert resume(game) is True
-    assert_packed(game, data)
+    monkeypatch.setattr(recover, "inspect", look)
+    assert job(game) is True
+    assert looks
 
 
 @pytest.mark.parametrize("job", [resume, undo])
@@ -469,6 +593,65 @@ def test_kept_file_whose_original_came_back_does_not_matter(packed):  # noqa: F8
     assert_packed(game, data)
 
 
+@pytest.mark.parametrize("finished", [True, False])
+def test_file_kept_before_a_later_compression_does_not_matter(  # noqa: F811
+    packed, monkeypatch, finished
+):
+    """Neither when that one was finished, nor when it was killed at the end."""
+    game, data, _ = packed
+    make_uncovered(game)
+    assert restore(game, stop_after(1)) is False
+    rewrite(game.install_dir / SPLIT, data[SPLIT], OLD + 99)  # Steam's verify
+    assert resume(game, stop_after(3)) is False
+    real = Store.append
+
+    def append(store, event):
+        if event["event"] == "done" and not finished:
+            raise Killed
+        real(store, event)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "append", append)
+        with suppress(Killed):
+            undo(game)
+    assert on_disk(game) == {}
+    assert state(game) is (State.PACKED if finished else State.PACKING)
+    assert undo(game, stop_after(0)) is False
+    assert state(game) is State.RESTORING
+    assert undo(game) is True
+    assert_packed(game, data)
+
+    # This restore does not keep the file, so it must not be said to.
+    assert restore(game, stop_after(0)) is False
+    rewrite(game.install_dir / SPLIT, data[SPLIT], OLD + 5)
+    with pytest.raises(SourceChanged):
+        undo(game)
+
+
+def test_undo_is_refused_truthfully_when_only_the_date_differs(  # noqa: F811
+    packed
+):
+    game, data, before = packed
+    make_uncovered(game)
+    assert restore(game, stop_after(1)) is False
+    rewrite(game.install_dir / SPLIT, data[SPLIT], OLD + 99)
+    with pytest.raises(UndoImpossible, match="content or date") as caught:
+        undo(game)
+    assert "finish" in str(caught.value)
+    assert resume(game) is True
+    assert_normal(game, data, before)
+
+
+def test_kept_file_that_was_removed_is_called_missing(packed):  # noqa: F811
+    """Finishing the restore would not work, so it must not be promised."""
+    game, *_ = packed
+    make_uncovered(game)
+    assert restore(game, stop_after(1)) is False
+    (game.install_dir / SPLIT).unlink()
+    with pytest.raises(Damaged):
+        undo(game)
+
+
 def test_undoing_a_compression_tells_what_is_kept(small, entries):  # noqa: F811
     game, data = small
     run(game, entries(game), should_stop=stop_after(1))
@@ -589,6 +772,26 @@ def assert_whole(game, data, moment):
     assert {path: found.get(path) for path in data} == data, moment
 
 
+def expected_end(began, job):
+    """The state that a recovery from another state has to end in."""
+    if began is State.NONE or (began is State.PACKED and job is undo):
+        return State.NONE
+    if began is State.PACKED:
+        return State.PACKED
+    forth = (began is State.PACKING) is (job is resume)
+    return State.PACKED if forth else State.NONE
+
+
+def assert_ended(game, data, before, end):
+    if end is State.PACKED:
+        assert_packed(game, data)
+    else:
+        assert state(game) is State.NONE
+        assert on_disk(game) == data
+        assert attributes(game) == before
+        assert not store_dir(game).exists()
+
+
 def check_kills(game, data, before, job, start, directions, step=1):
     """Kill a job at each moment, then recover in every way.
 
@@ -602,24 +805,6 @@ def check_kills(game, data, before, job, start, directions, step=1):
         shutil.rmtree(steamapps)
         shutil.copytree(start, steamapps)
 
-    def expect(began, first):
-        """Where a recovery from this state has to end."""
-        if began is State.NONE:
-            return State.NONE
-        towards_packed = began in (State.PACKING, State.PACKED)
-        if began is State.PACKED and first is resume:
-            return State.PACKED
-        return State.PACKED if towards_packed is (first is resume) else State.NONE
-
-    def assert_ended(end):
-        if end is State.PACKED:
-            assert_packed(game, data)
-        else:
-            assert state(game) is State.NONE
-            assert on_disk(game) == data
-            assert attributes(game) == before
-            assert not store_dir(game).exists()
-
     for moment in range(0, sys.maxsize, step):
         for number, first in enumerate((resume, undo, resume, undo)):
             again()
@@ -627,11 +812,11 @@ def check_kills(game, data, before, job, start, directions, step=1):
             began = state(game)
             assert began in directions, moment
             assert_whole(game, data, moment)
-            end = expect(began, first)
+            end = expected_end(began, first)
 
             if number >= 2:
                 made = progress_made(game)
-                in_child(lambda: first(game), moment * 7 % 101)
+                in_child(lambda: first(game), moment * 7 % 149)
                 assert_whole(game, data, moment)
                 now = state(game)
                 # Once it changed anything, its direction must be known.
@@ -639,11 +824,11 @@ def check_kills(game, data, before, job, start, directions, step=1):
                     going = {State.PACKED: State.PACKING, State.NONE: State.RESTORING}
                     assert now in (end, going[end]), moment
                 last = undo if (moment // step + number) % 2 else resume
-                end = expect(now, last)
+                end = expected_end(now, last)
                 assert last(game) is True
             else:
                 assert first(game) is True
-            assert_ended(end)
+            assert_ended(game, data, before, end)
         if not killed:
             return moment
 
@@ -670,6 +855,49 @@ def test_sigkill_while_restoring(quick_tools, tiny, entries, tmp_path):  # noqa:
         game, data, before, lambda: restore(game), tmp_path / "start", allowed
     )
     assert moments > 80
+
+
+@pytest.mark.parametrize(
+    "start, job",
+    [
+        ("half packed", resume),
+        ("half packed", undo),
+        ("packed", undo),
+        ("half restored", resume),
+        ("half restored", undo),
+        ("restored", resume),
+        ("restored", undo),
+    ],
+)
+def test_sigkill_at_every_step_of_a_recovery(  # noqa: F811
+    quick_tools, tiny, entries, tmp_path, monkeypatch, start, job
+):
+    game, data, before = tiny
+    chunks = stop_after(1) if start == "half packed" else never
+    run(game, entries(game), chunk_size=3 * KB, should_stop=chunks)
+    if start == "half restored":
+        restore(game, stop_after(1))
+    elif start == "restored":
+        finish_but_keep_the_store(game, monkeypatch)
+    began = state(game)
+    aim = expected_end(began, job)
+    allowed = {began, aim, State.PACKING if aim is State.PACKED else State.RESTORING}
+    steamapps = game.library / "steamapps"
+    shutil.copytree(steamapps, tmp_path / "start")
+    killed = True
+    moment = 0
+    while killed:
+        for last in (resume, undo):
+            shutil.rmtree(steamapps)
+            shutil.copytree(tmp_path / "start", steamapps)
+            killed = in_child(lambda: job(game), moment)
+            assert_whole(game, data, moment)
+            now = state(game)
+            assert now in allowed, moment
+            assert last(game) is True
+            assert_ended(game, data, before, expected_end(now, last))
+        moment += 1
+    assert moment > (5 if start == "restored" and job is resume else 40)
 
 
 def test_sigkill_with_the_real_tools(tiny, entries, tmp_path):

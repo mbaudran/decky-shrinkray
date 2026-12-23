@@ -122,7 +122,18 @@ def continue_pack(
     """Finish an interrupted pack, or compress again what a restore gave back."""
     store = Store(store_dir(game))
     with store.lock():
-        return _Packer(store, game, bin_dir, progress).run(should_stop)
+        return continue_locked_pack(store, game, bin_dir, progress, should_stop)
+
+
+def continue_locked_pack(
+    store: Store,
+    game: Game,
+    bin_dir: Optional[Path],
+    progress: Progress,
+    should_stop: ShouldStop,
+) -> PackResult:
+    """continue_pack for a caller that already holds the store's lock."""
+    return _Packer(store, game, bin_dir, progress).run(should_stop)
 
 
 def _check_input(files: list, method: Method, chunk_size: int) -> None:
