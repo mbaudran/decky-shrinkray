@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import stat
+from contextlib import suppress
 from pathlib import Path
 
 from .model import Game, InstallFolderMissing, LibraryMissing, UnsafePath
@@ -96,17 +97,38 @@ def is_original(info: os.stat_result, file: dict) -> bool:
     )
 
 
+def identity(info: os.stat_result) -> tuple:
+    """What changes when a file is replaced, written to or touched."""
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def discard(path: Path) -> None:
+    """Remove an unfinished file, if that is possible."""
+    with suppress(OSError):
+        os.unlink(path)
+
+
 def part_path(target: Path) -> Path:
     """A new temporary name beside a game file that is being restored."""
     return target.with_name(f".{secrets.token_hex(8)}.shrinkray-part")
 
 
 def game_parents(folder: Path, manifest: dict) -> list:
-    """The existing folders that hold the manifest's files."""
-    parents = {
-        resolve_inside(folder, file["path"]).parent: None
-        for file in manifest["files"]
-    }
+    """The existing folders that hold the manifest's files.
+
+    One that is no longer safely inside the game's folder is left out. The
+    jobs find out about it, and stop, when they look at the files in it.
+    """
+    parents = {}
+    for file in manifest["files"]:
+        with suppress(UnsafePath):
+            parents[resolve_inside(folder, file["path"]).parent] = None
     return [parent for parent in parents if parent.is_dir()]
 
 

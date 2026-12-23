@@ -96,6 +96,7 @@ def test_errors_share_one_base():
         model.BadInput,
         model.LibraryMissing,
         model.InstallFolderMissing,
+        model.Conflict,
     ):
         assert issubclass(error, EngineError)
     assert methods.ToolFailed is model.ToolFailed
@@ -349,6 +350,18 @@ def test_read_chunk_splits_and_checks_the_pieces(filled):
         read(lengths, hashes)
 
 
+def test_read_chunk_checks_a_piece_before_giving_the_next(filled):
+    """A restore publishes a file as soon as the next one begins."""
+    method = METHODS["fast"]
+    compress(method, [b"aa", b"bb"], filled.chunk_path("00000.lz4"), None)
+    hashes = [sha(b"xx"), sha(b"bb")]
+    blocks = filled.read_chunk("00000.lz4", [2, 2], hashes, method, None)
+    number, block = next(blocks)
+    assert (number, bytes(block)) == (0, b"aa")
+    with pytest.raises(Damaged):
+        next(blocks)
+
+
 def test_chunk_pieces_gives_the_place_in_each_file():
     big = one_file("big", 25)
     big["pieces"] = [piece("00000.zst", 0, 20), piece("00001.zst", 0, 5)]
@@ -496,6 +509,22 @@ def test_part_files_are_unique_and_cleaned(tmp_path):
     clean_parts(root, manifest_with(one_file("data/" + target.name), one_file("no/x")))
 
     assert set((root / "data").iterdir()) == {target, theirs}
+
+
+def test_parts_are_not_cleaned_through_a_symlink(tmp_path):
+    root = tmp_path / "game"
+    (root / "real").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "data").symlink_to(outside)
+    theirs = part_path(outside / "x")
+    ours = part_path(root / "real" / "x")
+    theirs.write_bytes(b"x")
+    ours.write_bytes(b"x")
+
+    clean_parts(root, manifest_with(one_file("data/x"), one_file("real/x")))
+
+    assert theirs.exists() and not ours.exists()
 
 
 # Paths

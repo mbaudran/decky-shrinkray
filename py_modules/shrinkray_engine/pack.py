@@ -18,12 +18,11 @@ import hashlib
 import os
 import shutil
 import stat
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from .manifest import VERSION, Piece, chunk_pieces
+from .manifest import VERSION, Piece, chunk_pieces, file_places
 from .methods import BLOCK, METHODS, Method, compress, find_tool
 from .model import (
     AlreadyPacked,
@@ -37,8 +36,10 @@ from .model import (
     SourceChanged,
 )
 from .paths import (
+    discard,
     fsync_folder,
     game_parents,
+    identity,
     install_folder,
     is_original,
     resolve_inside,
@@ -224,12 +225,7 @@ class _Packer:
         self.method = METHODS[job.manifest["method"]]
         self.chunks = chunk_pieces(job.manifest)
         self.total = sum(file["size"] for file in job.manifest["files"])
-        self.places = {}  # path -> [(chunk, number of the piece in it, piece)]
-        for chunk, pieces in self.chunks.items():
-            for number, piece in enumerate(pieces):
-                self.places.setdefault(piece.file["path"], []).append(
-                    (chunk, number, piece)
-                )
+        self.places = file_places(self.chunks)
 
     def run(self, should_stop: ShouldStop) -> PackResult:
         self._check_start()
@@ -305,7 +301,7 @@ class _Packer:
                 del self.verified[chunk]
             os.replace(temporary, path)
         except (EngineError, OSError):
-            _discard(temporary)
+            discard(temporary)
             raise
         event = {
             "event": "verified",
@@ -323,7 +319,7 @@ class _Packer:
                 pass
             self.store.append(event)
         except (EngineError, OSError):
-            _discard(path)
+            discard(path)
             raise
         self.verified[chunk] = event
 
@@ -379,7 +375,7 @@ class _Originals:
             return None
         if not is_original(info, file):
             raise SourceChanged(f"{file['path']} changed since it was scanned")
-        return _identity(info)
+        return identity(info)
 
     def read(self, piece: Piece) -> Iterator[bytes]:
         """Yield a piece's bytes. Only check_unchanged makes them trustworthy."""
@@ -389,7 +385,7 @@ class _Originals:
             raise SourceChanged(f"{path} is gone")
         left = piece.length
         with open(resolve_inside(self.folder, path), "rb") as source:
-            if _identity(os.fstat(source.fileno())) != found:
+            if identity(os.fstat(source.fileno())) != found:
                 raise SourceChanged(f"{path} was replaced while it was opened")
             source.seek(piece.file_offset)
             while left:
@@ -419,23 +415,8 @@ class _Originals:
             raise SourceChanged(f"{path} is not the file that was compressed")
 
 
-def _identity(info: os.stat_result) -> tuple:
-    return (
-        info.st_dev,
-        info.st_ino,
-        info.st_size,
-        info.st_mtime_ns,
-        info.st_ctime_ns,
-    )
-
-
 def _forget_cached(path: Path) -> None:
     """Have the check read the drive itself, not the copy still in memory."""
     if hasattr(os, "posix_fadvise"):
         with open(path, "rb") as chunk:
             os.posix_fadvise(chunk.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-
-
-def _discard(path: Path) -> None:
-    with suppress(OSError):
-        os.unlink(path)

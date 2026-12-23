@@ -64,6 +64,14 @@ class AlreadyPacked(EngineError):
     """The game already has a store, finished or not."""
 
 
+class Conflict(EngineError):
+    """Other files are where the originals belong. Both copies were kept."""
+
+    def __init__(self, paths: list):
+        super().__init__(f"other files are in the way: {', '.join(paths)}")
+        self.paths = paths
+
+
 class Damaged(EngineError):
     """A chunk is missing, or does not give back the original data."""
 

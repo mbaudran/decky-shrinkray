@@ -37,6 +37,15 @@ def chunk_pieces(manifest: dict) -> dict:
     }
 
 
+def file_places(chunks: dict) -> dict:
+    """Map each file's path to its [(chunk, number of the piece in it, piece)]."""
+    places = {}
+    for chunk, pieces in chunks.items():
+        for number, piece in enumerate(pieces):
+            places.setdefault(piece.file["path"], []).append((chunk, number, piece))
+    return places
+
+
 def check_manifest(manifest: dict) -> None:
     """Raise unless every field is sound and every byte of every file has a place."""
     try:

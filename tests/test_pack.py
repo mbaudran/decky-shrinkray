@@ -816,7 +816,7 @@ class Killed(BaseException):
 STEPS = ("mkdir", "replace", "unlink", "fsync", "ftruncate")
 
 
-def kill_at(patch, moment):
+def kill_at(patch, moment, steps=STEPS):
     """Die at the given moment, counting before and after every step."""
     count = iter(range(sys.maxsize))
 
@@ -824,7 +824,7 @@ def kill_at(patch, moment):
         if next(count) >= moment:
             raise Killed
 
-    for name in STEPS:
+    for name in steps:
 
         def wrapper(*args, _real=getattr(os, name), **kwargs):
             tick()

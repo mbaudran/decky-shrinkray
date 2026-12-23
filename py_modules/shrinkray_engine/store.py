@@ -251,8 +251,9 @@ class Store:
         """Decompress a chunk, yielding (piece number, block).
 
         Raises Damaged unless the pieces have exactly these lengths and
-        SHA-256 hashes. That can come after some blocks, so nothing may be
-        relied on until the iteration finishes.
+        SHA-256 hashes. That can come after some blocks, so a piece may not
+        be relied on until the next piece begins or the iteration finishes:
+        its hash has been checked by then.
         """
         if len(lengths) != len(hashes):
             raise Damaged(chunk)
