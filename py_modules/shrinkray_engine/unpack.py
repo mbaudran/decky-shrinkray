@@ -4,7 +4,8 @@ The job is a loop over the manifest that can be killed and run again at any
 moment. Everything is looked at before anything is changed. A file that is
 there may be:
 
-- the original, by size and mtime, or by its content: it is accepted
+- the original, by its content: it is accepted. If no good chunk holds a part
+  of it, there is nothing to lose, and its size and mtime are enough
 - another file, while good chunks hold the whole original: a Conflict, and the
   job does not start
 - another file, and the original can no longer be given back: it is the only
@@ -237,10 +238,16 @@ class _Unpacker:
                 continue
             self.found[path] = identity(info)
             if is_original(info, file):
-                continue
-            if self._has_content(target, info, file, hashes):
+                # Size and mtime can be the same for other content. Before a
+                # good chunk is given up for the file, it has to match.
+                if not self._is_in_good_chunks(file, any):
+                    continue
+                if self._has_content(target, info, file, hashes):
+                    continue
+            elif self._has_whole_content(target, info, file, hashes):
                 self.touched.append(file)
-            elif self._is_covered(file):
+                continue
+            if self._is_in_good_chunks(file, all):
                 conflicts.append(path)
             else:
                 self.kept.append(file)
@@ -248,32 +255,45 @@ class _Unpacker:
             raise Conflict(conflicts)
         return missing
 
-    def _is_covered(self, file: dict) -> bool:
-        """Whether every piece of a file is in a good chunk.
+    def _is_in_good_chunks(self, file: dict, any_or_all) -> bool:
+        """Whether any piece, or all pieces, of a file are in good chunks.
 
         This is not "no piece is in self.bad": a chunk whose event is odd may
         still hold the original, so then the file must not count as the only
         copy.
         """
-        return all(
+        return any_or_all(
             self.store.is_good(piece["chunk"], self.verified)
             for piece in file["pieces"]
+        )
+
+    def _known_pieces(self, file: dict, hashes: dict) -> list:
+        """The pieces of a file whose hash is known, as [(piece, hash)].
+
+        The hashes of a dropped chunk still tell what was in it. A piece that
+        was never in a verified chunk has no hash.
+        """
+        return [
+            (piece, hashes[chunk][number])
+            for chunk, number, piece in self.places[file["path"]]
+            if len(hashes.get(chunk, ())) == len(self.chunks[chunk])
+        ]
+
+    def _has_whole_content(
+        self, target: Path, info: os.stat_result, file: dict, hashes: dict
+    ) -> bool:
+        """Whether a file is known to have all of the original's bytes."""
+        return (
+            stat.S_ISREG(info.st_mode)
+            and info.st_size == file["size"]
+            and len(self._known_pieces(file, hashes)) == len(file["pieces"])
+            and self._has_content(target, info, file, hashes)
         )
 
     def _has_content(
         self, target: Path, info: os.stat_result, file: dict, hashes: dict
     ) -> bool:
-        """Whether a file has the original's bytes, by the journaled hashes.
-
-        The hashes of a dropped chunk still tell what was in it. A piece that
-        was never in a verified chunk has no hash, so nothing can be said.
-        """
-        if not stat.S_ISREG(info.st_mode) or info.st_size != file["size"]:
-            return False
-        places = self.places[file["path"]]
-        for chunk, _, _ in places:
-            if len(hashes.get(chunk, ())) != len(self.chunks[chunk]):
-                return False
+        """Whether a file has the original's bytes, as far as they are known."""
         try:
             fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
         except PermissionError:
@@ -281,9 +301,8 @@ class _Unpacker:
         with open(fd, "rb") as source:
             if identity(os.fstat(fd)) != identity(info):
                 return False
-            for chunk, number, piece in places:
-                self.stop.now()
-                if self._hash_piece(source, piece) != hashes[chunk][number]:
+            for piece, sha256 in self._known_pieces(file, hashes):
+                if self._hash_piece(source, piece) != sha256:
                     return False
         return True
 

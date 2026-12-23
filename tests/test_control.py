@@ -18,6 +18,7 @@ from test_unpack import (
 )
 
 from shrinkray_engine import control, methods, recover
+from shrinkray_engine import pack as pack_module
 from shrinkray_engine.model import Busy
 from shrinkray_engine.pack import PackResult, continue_pack, pack
 from shrinkray_engine.recover import State
@@ -125,6 +126,29 @@ def test_stop_while_a_chunk_is_restored(big, job):
     assert state(game) is State.RESTORING
     assert resume(game)
     assert_restored(game, data, before)
+
+
+@pytest.mark.parametrize("job", [unpack, recover.undo])
+def test_stop_while_files_that_are_there_are_hashed(big, monkeypatch, job):
+    """A compression that was killed before it deleted anything is undone."""
+    game, data, before, compress = big
+    with monkeypatch.context() as patch:
+        patch.setattr(pack_module._Packer, "_delete_if_packed", never_deletes)
+        with pytest.raises(ZeroDivisionError):
+            compress()
+    events = Store(store_dir(game)).events()
+    watch = Watch(lambda watch: len(watch.told) >= 4)
+    assert job(game, None, watch.progress, watch.asked) is False
+    assert watch.told_since <= 2
+    assert on_disk(game) == data
+    assert Store(store_dir(game)).events() == events
+    assert state(game) is State.PACKING
+    assert undo(game)
+    assert_restored(game, data, before)
+
+
+def never_deletes(packer, file):
+    raise ZeroDivisionError
 
 
 def test_many_small_blocks_are_as_good_as_a_big_one(monkeypatch):

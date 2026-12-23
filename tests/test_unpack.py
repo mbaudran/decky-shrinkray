@@ -30,6 +30,7 @@ from test_pack import (
     stop_after,
 )
 
+from shrinkray_engine import control
 from shrinkray_engine import pack as pack_module
 from shrinkray_engine import space as space_module
 from shrinkray_engine import store as store_module
@@ -473,6 +474,136 @@ def test_unreadable_original_that_was_never_packed(  # noqa: F811
     assert on_disk(game) == data
 
 
+# Files that only look like the original
+
+
+def alter(path, offset=0):
+    """Change one byte of a file, and nothing that a look at it would show."""
+    info = os.stat(path)
+    path.chmod(0o600)
+    with open(path, "r+b") as file:
+        file.seek(offset)
+        byte = file.read(1)[0]
+        file.seek(offset)
+        file.write(bytes([byte ^ 255]))
+    path.chmod(stat.S_IMODE(info.st_mode))
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def kill_before_deleting(game, listed, monkeypatch, name):
+    real = os.unlink
+
+    def die(path, **kwargs):
+        if os.path.basename(path) == name:
+            raise Killed
+        real(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", die)
+        with pytest.raises(Killed):
+            run(game, listed)
+
+
+def test_altered_file_does_not_cost_the_good_chunk(
+    small, entries, monkeypatch  # noqa: F811
+):
+    """Killed between verifying and deleting, so both copies are there."""
+    game, data = small
+    before = attributes(game)
+    kill_before_deleting(game, entries(game), monkeypatch, "a.pak")
+    target = game.install_dir / "a.pak"
+    alter(target, 5000)
+    altered = target.read_bytes()
+    with pytest.raises(SourceChanged, match="a.pak"):
+        resume(game)
+    chunks = chunks_of(game)
+    kept = []
+    for _ in range(2):
+        with pytest.raises(Conflict) as caught:
+            unpack(game, None, quiet, never, kept.append)
+        assert caught.value.paths == ["a.pak"]
+    assert kept == []
+    assert target.read_bytes() == altered
+    assert chunks_of(game) == chunks
+
+    target.unlink()
+    assert restore(game)
+    assert_restored(game, data, before)
+
+
+@pytest.mark.parametrize("piece", [0, 1])
+@pytest.mark.parametrize("dropped", [False, True])
+def test_altered_file_that_chunks_hold_in_part_is_kept(
+    small, entries, piece, dropped  # noqa: F811
+):
+    """Its pieces 0 and 1 are known. The chunk of 0 may be gone already."""
+    game, data = small
+    run(game, entries(game, SPLIT), should_stop=stop_after(2))
+    if dropped:
+        store = Store(store_dir(game))
+        store.append({"event": "dropped", "chunk": "00000.lz4"})
+        store.chunk_path("00000.lz4").unlink()
+    target = game.install_dir / SPLIT
+    alter(target, piece * 64 * KB)
+    altered = target.read_bytes()
+    before = attributes_and_inode(target)
+    kept = []
+    assert unpack(game, None, quiet, never, kept.append)
+    assert kept == [SPLIT]
+    assert attributes_and_inode(target) == before
+    assert on_disk(game) == {**data, SPLIT: altered}
+
+
+def test_only_files_with_a_piece_in_a_good_chunk_are_hashed(
+    small, entries, monkeypatch  # noqa: F811
+):
+    game, data = small
+    listed = entries(game)
+    kill_before_deleting(game, listed, monkeypatch, "a.pak")
+    real = unpack_module._Unpacker._hash_piece
+    hashed = []
+
+    def noting(unpacker, source, piece):
+        hashed.append(piece.file["path"])
+        return real(unpacker, source, piece)
+
+    monkeypatch.setattr(unpack_module._Unpacker, "_hash_piece", noting)
+    assert restore(game)
+    assert hashed == ["a.pak", "data/b.pak"]
+    assert on_disk(game) == data
+
+
+def test_file_that_cannot_be_compared_with_its_good_chunk(packed):
+    game, data, before = packed
+    target = game.install_dir / "a.pak"
+    rewrite(target, data["a.pak"])
+    os.utime(target, ns=(1, before["a.pak"][1]))
+    target.chmod(0)
+    with pytest.raises(Conflict):
+        restore(game)
+    assert len(chunks_of(game)) == 5
+    target.chmod(0o600)
+    assert restore(game)
+    assert_restored(game, data, before)
+
+
+def test_kept_file_that_looks_like_the_original_leaves_a_way_out(packed):
+    game, data, before = packed
+    make_uncovered(game)
+    target = game.install_dir / SPLIT
+    rewrite(target, data[SPLIT])
+    os.utime(target, ns=(1, before[SPLIT][1]))
+    alter(target)
+    altered = target.read_bytes()
+    assert restore(game, stop_after(1)) is False
+    with pytest.raises(SourceChanged, match=SPLIT):
+        resume(game)
+    kept = []
+    assert unpack(game, None, quiet, never, kept.append)
+    assert kept == [SPLIT]
+    assert on_disk(game) == {**data, SPLIT: altered}
+
+
 # Undoing a pack
 
 
@@ -707,8 +838,10 @@ def test_damage_to_a_file_that_is_there_does_not_matter(packed):
         rewrite(game.install_dir / path, data[path])
         os.utime(game.install_dir / path, ns=(1, before[path][1]))
     store = Store(store_dir(game))
-    event = store.verified()["00001.lz4"]
-    store.append({**event, "piece_hashes": [event["piece_hashes"][0], "0" * 64]})
+    chunk = store.chunk_path("00001.lz4")
+    parts = [data["a.pak"], b"B" * len(data["data/b.pak"])]
+    size = compress(METHODS["fast"], parts, chunk, None)
+    store.append({**store.verified()["00001.lz4"], "compressed_size": size})
     flip(store.chunk_path("00003.lz4"))
     assert restore(game)
     assert_restored(game, data, before)
@@ -1286,8 +1419,9 @@ def test_store_is_not_removed_while_a_file_is_waiting(packed, monkeypatch):
     assert on_disk(game) == data
 
 
-def test_stop_while_comparing_a_large_file(packed):
+def test_stop_while_comparing_a_large_file(packed, monkeypatch):
     game, data, _ = packed
+    monkeypatch.setattr(control, "ASK_EVERY", 64 * KB)
     rewrite(game.install_dir / SPLIT, data[SPLIT], OLD + 99)
     events = names(game)
     assert restore(game, stop_after(1)) is False
