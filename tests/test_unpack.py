@@ -958,6 +958,7 @@ def test_chunk_that_also_starts_a_later_file_is_kept(fake_game):
             ],
         }
     )
+    store.append({"event": "started", "job": "pack"})
     for chunk, parts in (
         ("00000.lz4", [small_file, large_file[:1000]]),
         ("00001.lz4", [large_file[1000:]]),
@@ -972,6 +973,7 @@ def test_chunk_that_also_starts_a_later_file_is_kept(fake_game):
                 "compressed_size": size,
             }
         )
+    store.append({"event": "done", "job": "pack"})
 
     second = store.chunk_path("00001.lz4")
     second.rename(game.library / "aside")

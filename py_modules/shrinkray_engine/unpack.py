@@ -12,7 +12,8 @@ there may be:
   copy, so it is kept exactly as it is, and journaled as "kept"
 
 Only a file that is back lets go of its chunks. So nothing the job deletes can
-turn a Conflict into a kept file. Then, for each chunk, in this order:
+turn a Conflict into a kept file. Then, for each chunk (from the last one to the
+first if the compression never finished, see space.py), in this order:
 
 1. accept the files that are already there: flush them, then correct mode and
    mtime, which make a file count as the original, and flush again
@@ -57,7 +58,14 @@ from .paths import (
     part_path,
     resolve_inside,
 )
-from .space import bad_chunks, sort_out, space_for
+from .space import (
+    bad_chunks,
+    sort_out,
+    space_for,
+    space_to_turn_back,
+    turning_back_order,
+    turns_back_a_pack,
+)
 from .store import Store, full_disk_as_no_space, store_dir
 
 LINKS_UNSUPPORTED = (
@@ -145,6 +153,7 @@ class _Unpacker:
         self.method = METHODS[job.manifest["method"]]
         self.chunks = chunk_pieces(job.manifest)
         self.places = file_places(self.chunks)
+        self.order = list(self.chunks)
         self.total = sum(file["size"] for file in job.manifest["files"])
         self.done = 0
         self.found = {}  # path -> identity of a file that was already there
@@ -176,7 +185,7 @@ class _Unpacker:
             if on_kept is not None:
                 on_kept(file["path"])
         waiting = []  # chunks that were read, but have files not yet back
-        for chunk in self.chunks:
+        for chunk in self.order:
             self.stop.now()
             self._bring_back(chunk)
             waiting.append(chunk)
@@ -204,10 +213,17 @@ class _Unpacker:
         missing = self._find_files()
         to_restore, lost = sort_out(missing, self.bad)
         self.lost = {file["path"] for file in lost}
+        turns_back = turns_back_a_pack(self.store.events())
+        if turns_back:
+            absent = {file["path"] for file in missing}
+            self.order = turning_back_order(self.chunks, absent)
         if not to_restore:
             return
         find_tool(self.method.tool, self.bin_dir)
-        needed = space_for(self.manifest, to_restore, lost, self.verified)
+        if turns_back:
+            needed = space_to_turn_back(self.store, self.manifest, to_restore, lost)
+        else:
+            needed = space_for(self.manifest, to_restore, lost, self.verified)
         free = shutil.disk_usage(self.store.path).free
         if free < needed:
             raise NoSpace(f"{needed} bytes must be free, but only {free} are")
@@ -372,6 +388,7 @@ class _Unpacker:
 
     def _damaged(self, waiting: list) -> Damaged:
         """The error for chunks that must stay, with the files they wait for."""
+        waiting = [chunk for chunk in self.chunks if chunk in waiting]
         chunks = [
             chunk
             for chunk in waiting
