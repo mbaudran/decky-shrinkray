@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 
 
 @dataclass(frozen=True)
@@ -73,11 +74,20 @@ class Conflict(EngineError):
 
 
 class Damaged(EngineError):
-    """A chunk is missing, or does not give back the original data."""
+    """A chunk is missing, or does not give back the original data.
 
-    def __init__(self, chunk: str):
-        super().__init__(f"compressed file {chunk} is missing or damaged")
+    After a restore, chunks lists every damaged chunk it met, chunk is the
+    first of them, and files lists what could not be given back.
+    """
+
+    def __init__(self, chunk: str, chunks: Sequence = (), files: Sequence = ()):
         self.chunk = chunk
+        self.chunks = list(chunks) or [chunk]
+        self.files = list(files)
+        message = f"missing or damaged compressed files: {', '.join(self.chunks)}"
+        if self.files:
+            message += f"; not restored: {', '.join(self.files)}"
+        super().__init__(message)
 
 
 class Busy(EngineError):

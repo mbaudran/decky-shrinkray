@@ -1,8 +1,17 @@
 """Restoring: put a game's files back from its chunks, then delete the chunks.
 
 The job is a loop over the manifest that can be killed and run again at any
-moment. Everything is looked at before anything is changed. Then, for each
-chunk, in this order:
+moment. Everything is looked at before anything is changed. A file that is
+there may be:
+
+- the original, by size and mtime, or by its content: it is accepted
+- another file, while good chunks hold the whole original: a Conflict, and the
+  job does not start
+- another file, and the original can no longer be given back: it is the only
+  copy, so it is kept exactly as it is, and journaled as "kept"
+
+Only a file that is back lets go of its chunks. So nothing the job deletes can
+turn a Conflict into a kept file. Then, for each chunk, in this order:
 
 1. accept the files that are already there: correct mode and mtime, flush them
 2. write each missing file under a temporary name beside its place, checking
@@ -12,7 +21,9 @@ chunk, in this order:
 4. journal "restored" for each of these files
 5. for each chunk whose files are now all back, journal "dropped", then delete
 
-When no chunk is left, it journals "done" and removes the store.
+When no chunk is left, it journals "done" and removes the store. A damaged
+chunk only holds back the files in it: the others are restored, then Damaged is
+raised. The chunks of files that are not back all stay.
 """
 
 import errno
@@ -27,7 +38,16 @@ from typing import Callable, Optional
 
 from .manifest import Piece, chunk_pieces, file_places
 from .methods import BLOCK, METHODS, find_tool
-from .model import Conflict, Damaged, Game, NoSpace, SourceChanged, UnsafePath
+from .model import (
+    Conflict,
+    Damaged,
+    EngineError,
+    Game,
+    LibraryMissing,
+    NoSpace,
+    SourceChanged,
+    UnsafePath,
+)
 from .pack import CHUNK_SIZE
 from .paths import (
     discard,
@@ -37,7 +57,7 @@ from .paths import (
     part_path,
     resolve_inside,
 )
-from .store import Store, full_disk_as_no_space, missing_files, store_dir
+from .store import Store, full_disk_as_no_space, store_dir
 
 FREE_SPACE_MARGIN = 1 << 30
 
@@ -51,33 +71,62 @@ LINKS_UNSUPPORTED = (
 
 Progress = Callable[[int, int], None]
 ShouldStop = Callable[[], bool]
+OnKept = Callable[[str], None]
 
 
 def space_needed(store: Store) -> int:
     """The free bytes a restore of this store needs, given what is left to do.
 
     That is what the missing files will take beyond their chunks, room for the
-    largest file and its chunks to exist side by side, and a margin. It is 0
-    if no file is missing. Raises Damaged if one cannot be restored.
+    largest file and its chunks to exist side by side, and a margin. Files that
+    can't be restored don't count. It is 0 if there is nothing to write.
     """
     manifest = store.read_manifest()
     folder = store.path.parent.parent / "common" / manifest["install_dir"]
     verified = store.verified()
-    missing = missing_files(store, manifest, folder, verified)
-    return _space_for(manifest, missing, verified)
+    missing = []
+    for file in manifest["files"]:
+        try:
+            os.lstat(resolve_inside(folder, file["path"]))
+        except FileNotFoundError:
+            missing.append(file)
+    bad = _bad_chunks(store, chunk_pieces(manifest), verified)
+    return _space_for(manifest, *_sort_out(missing, bad), verified)
 
 
-def _space_for(manifest: dict, missing: list, verified: dict) -> int:
-    if not missing:
+def _bad_chunks(store: Store, chunks: dict, verified: dict) -> set:
+    """The chunks that can be seen not to give anything back."""
+    return {
+        chunk
+        for chunk, pieces in chunks.items()
+        if not store.is_good(chunk, verified)
+        or len(verified[chunk]["piece_hashes"]) != len(pieces)
+    }
+
+
+def _sort_out(missing: list, bad: set) -> tuple:
+    """Split missing files into those to restore and those in bad chunks."""
+    to_restore, lost = [], []
+    for file in missing:
+        is_lost = any(piece["chunk"] in bad for piece in file["pieces"])
+        (lost if is_lost else to_restore).append(file)
+    return to_restore, lost
+
+
+def _space_for(manifest: dict, to_restore: list, lost: list, verified: dict) -> int:
+    if not to_restore:
         return 0
-    paths = {file["path"] for file in missing}
+    wanted = {file["path"] for file in to_restore}
+    stays = {piece["chunk"] for file in lost for piece in file["pieces"]}
     grown = 0
     for chunk, pieces in chunk_pieces(manifest).items():
         all_bytes = sum(piece.length for piece in pieces)
-        to_write = sum(p.length for p in pieces if p.file["path"] in paths)
+        to_write = sum(p.length for p in pieces if p.file["path"] in wanted)
         if to_write == 0:
             continue
-        growth = to_write - verified[chunk]["compressed_size"]
+        growth = to_write
+        if chunk not in stays:
+            growth -= verified[chunk]["compressed_size"]
         if to_write < all_bytes:
             # It may free more than it gives back, but perhaps only at the end.
             growth = max(growth, 0)
@@ -87,7 +136,7 @@ def _space_for(manifest: dict, missing: list, verified: dict) -> int:
             verified[chunk]["compressed_size"]
             for chunk in {piece["chunk"] for piece in file["pieces"]}
         )
-        for file in missing
+        for file in to_restore
     )
     return grown + max(CHUNK_SIZE, largest) + FREE_SPACE_MARGIN
 
@@ -98,6 +147,7 @@ def unpack(
     bin_dir: Optional[Path],
     progress: Progress,
     should_stop: ShouldStop,
+    on_kept: Optional[OnKept] = None,
 ) -> bool:
     """Give a game its files back and remove its store.
 
@@ -105,16 +155,28 @@ def unpack(
     true the job ends before the next chunk and returns False. Calling unpack
     again finishes it, as it does after any error once the cause is gone. A
     file that spans chunks and was not complete is then started over.
+
+    on_kept is told the path of each file that is not the original but stays,
+    because the original can't be given back. A later run tells it again.
+
+    Damaged is raised after restoring every file that can be. Once the other
+    files are back some other way, such as Steam's verify, unpack finishes.
     """
     store = Store(store_dir(game))
     with store.lock():
-        unpacker = _Unpacker(store, game, bin_dir, progress, should_stop)
         try:
-            unpacker.run()
-        except _Stopped:
-            return False
-        finally:
-            unpacker.discard_parts()
+            unpacker = _Unpacker(store, game, bin_dir, progress, should_stop)
+            try:
+                unpacker.run(on_kept)
+            except _Stopped:
+                return False
+            finally:
+                unpacker.discard_parts()
+        except (EngineError, OSError) as error:
+            # Without its card, everything looks missing or damaged.
+            if not os.path.isdir(store.path.parent.parent):
+                raise LibraryMissing("the Steam library is gone") from error
+            raise
         return True
 
 
@@ -157,10 +219,13 @@ class _Unpacker:
         self.done = 0
         self.found = {}  # path -> identity of a file that was already there
         self.touched = []  # those of them with another mtime, or another link
+        self.kept = []  # other files, whose originals can't be given back
+        self.bad = set()  # chunks known to be missing or damaged
+        self.lost = set()  # paths of missing files that can't be given back
         self.back = {}  # path -> identity of a file that is safely in place
         self.parts = {}  # path -> _Part
 
-    def run(self) -> None:
+    def run(self, on_kept: Optional[OnKept]) -> None:
         self._check_start()
         self.store.append({"event": "started", "job": "unpack"})
         # First of all, because without this folder a pack can't continue.
@@ -170,21 +235,30 @@ class _Unpacker:
         # turn of their chunk, nor for a stop: after this, the job can be undone.
         for file in self.touched:
             self._accept(file)
+        for file in self.kept:
+            self._keep(file)
+            if on_kept is not None:
+                on_kept(file["path"])
         waiting = []  # chunks that were read, but have files not yet back
         for chunk in self.chunks:
             self._stop_if_asked()
             self._bring_back(chunk)
             waiting.append(chunk)
             waiting = [chunk for chunk in waiting if not self._drop_if_done(chunk)]
+        if self.lost:
+            self._raise_damaged()
         self.store.append({"event": "done", "job": "unpack"})
         self.store.remove()
 
     def discard_parts(self) -> None:
         """Remove what is unfinished. It is never the only copy of anything."""
-        while self.parts:
-            _, part = self.parts.popitem()
-            os.close(part.fd)
-            discard(part.path)
+        for path in list(self.parts):
+            self._discard_part(path)
+
+    def _discard_part(self, path: str) -> None:
+        part = self.parts.pop(path)
+        os.close(part.fd)
+        discard(part.path)
 
     def _stop_if_asked(self) -> None:
         if self.should_stop():
@@ -194,49 +268,66 @@ class _Unpacker:
 
     def _check_start(self) -> None:
         """Look at everything before changing anything."""
-        self._find_files()
-        missing = missing_files(
-            self.store, self.manifest, self.folder, self.verified
-        )
-        if not missing:
+        self.bad = _bad_chunks(self.store, self.chunks, self.verified)
+        missing = self._find_files()
+        to_restore, lost = _sort_out(missing, self.bad)
+        self.lost = {file["path"] for file in lost}
+        if not to_restore:
             return
-        for file in missing:
-            for chunk, _, _ in self.places[file["path"]]:
-                hashes = self.verified[chunk]["piece_hashes"]
-                if len(hashes) != len(self.chunks[chunk]):
-                    raise Damaged(chunk)
         find_tool(self.method.tool, self.bin_dir)
-        needed = _space_for(self.manifest, missing, self.verified)
+        needed = _space_for(self.manifest, to_restore, lost, self.verified)
         free = shutil.disk_usage(self.store.path).free
         if free < needed:
             raise NoSpace(f"{needed} bytes must be free, but only {free} are")
 
-    def _find_files(self) -> None:
-        """Note the originals that are there. Raise Conflict for other files."""
+    def _find_files(self) -> list:
+        """Judge the files that are there, and return those that are not.
+
+        Raises Conflict if a file is not the original while good chunks hold
+        all of the original.
+        """
         hashes = {
             event["chunk"]: event["piece_hashes"]
             for event in self.store.events()
             if event["event"] == "verified"
         }
         conflicts = []
+        missing = []
         for file in self.manifest["files"]:
             path = file["path"]
             try:
                 target = resolve_inside(self.folder, path)
                 info = os.lstat(target)
             except FileNotFoundError:
+                missing.append(file)
                 continue
             except UnsafePath:
                 conflicts.append(path)
                 continue
-            if not is_original(info, file):
-                if not self._has_content(target, info, file, hashes):
-                    conflicts.append(path)
-                    continue
-                self.touched.append(file)
             self.found[path] = identity(info)
+            if is_original(info, file):
+                continue
+            if self._has_content(target, info, file, hashes):
+                self.touched.append(file)
+            elif self._is_covered(file):
+                conflicts.append(path)
+            else:
+                self.kept.append(file)
         if conflicts:
             raise Conflict(conflicts)
+        return missing
+
+    def _is_covered(self, file: dict) -> bool:
+        """Whether every piece of a file is in a good chunk.
+
+        This is not "no piece is in self.bad": a chunk whose event is odd may
+        still hold the original, so then the file must not count as the only
+        copy.
+        """
+        return all(
+            self.store.is_good(piece["chunk"], self.verified)
+            for piece in file["pieces"]
+        )
 
     def _has_content(
         self, target: Path, info: os.stat_result, file: dict, hashes: dict
@@ -304,18 +395,53 @@ class _Unpacker:
     # Files
 
     def _bring_back(self, chunk: str) -> None:
-        """Put back every file that is complete with this chunk."""
+        """Put back every file that is complete with this chunk.
+
+        If the chunk is damaged, the files in it that are not back are lost,
+        together with what other chunks gave of them.
+        """
         wanted = False
         for piece in self.chunks[chunk]:
             path = piece.file["path"]
-            if path in self.back:
+            if path in self.back or path in self.lost:
                 continue
             if path in self.found:
                 self._accept(piece.file)
             else:
                 wanted = True
-        if wanted:
+        if not wanted:
+            return
+        try:
             self._read(chunk)
+        except Damaged:
+            self.bad.add(chunk)
+            for piece in self.chunks[chunk]:
+                path = piece.file["path"]
+                if path not in self.back:
+                    self.lost.add(path)
+                    if path in self.parts:
+                        self._discard_part(path)
+
+    def _raise_damaged(self) -> None:
+        chunks = [
+            chunk
+            for chunk, pieces in self.chunks.items()
+            if chunk in self.bad
+            and any(piece.file["path"] in self.lost for piece in pieces)
+        ]
+        files = [
+            file["path"]
+            for file in self.manifest["files"]
+            if file["path"] in self.lost
+        ]
+        raise Damaged(chunks[0], chunks, files)
+
+    def _keep(self, file: dict) -> None:
+        """Leave a file as it is, and let go of what is left of its original."""
+        path = file["path"]
+        self.back[path] = self.found[path]
+        self.store.append({"event": "kept", "path": path})
+        self._advance(file["size"])
 
     def _accept(self, file: dict) -> None:
         """Make sure of a file that was already there, without rewriting it."""
@@ -350,8 +476,6 @@ class _Unpacker:
     def _read(self, chunk: str) -> None:
         """Decompress a chunk into the files that are missing."""
         pieces = self.chunks[chunk]
-        if not self.store.is_good(chunk, self.verified):
-            raise Damaged(chunk)
         blocks = self.store.read_chunk(
             chunk,
             [piece.length for piece in pieces],
@@ -377,9 +501,9 @@ class _Unpacker:
         self._finish_piece(pieces[current])
 
     def _part(self, file: dict) -> Optional[_Part]:
-        """The unfinished file to write to, or None if the file is back."""
+        """The unfinished file to write to, or None if none is wanted."""
         path = file["path"]
-        if path in self.back:
+        if path in self.back or path in self.lost:
             return None
         if path not in self.parts:
             target = self._target(file)
