@@ -92,7 +92,7 @@ These ranges are rough estimates, not measurements. The plugin reads about 256 M
 
 Extra space needed at the peak is roughly one chunk, or the compressed size of the largest file if that is bigger. This is checked before starting.
 
-**Restoring** reverses this: write to temporary names, verify hashes, rename, record, then delete the chunk. Free space is checked first, with a 1 GB margin **[call]**.
+**Restoring** reverses this: write to temporary names, verify hashes, rename, record, then delete the chunk. Free space is checked first, with a 1 GB margin **[call]**. Cancelling an unfinished compression skips the margin, so that it also works on a nearly full drive.
 
 **Recovery:** the plugin reads the journal at startup and shows any interrupted job as paused, with Resume and Undo. Decky force-stops a plugin about 5 seconds after asking it to stop, so the engine must be safe to kill at any moment.
 

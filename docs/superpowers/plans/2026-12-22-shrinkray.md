@@ -66,7 +66,7 @@ These rules bind Tasks 4 to 6:
 | `py_modules/shrinkray_engine/unpack.py` | Restoring |
 | `py_modules/shrinkray_engine/recover.py` | State after interruption, undo, discarding an archive |
 | `py_modules/shrinkray_engine/estimate.py` | Sampling and estimates |
-| `py_modules/shrinkray_engine/restore_cli.py` | Standalone restore, copied beside archives |
+| `py_modules/shrinkray_engine/kit.py`, `restore_cli.py` | The restore kit; the standalone restore it holds |
 | `service.py`, `main.py` | Library list, job queue; Decky wrapper |
 | `src/index.tsx`, `src/api.ts`, `src/Panel.tsx`, `src/MethodModal.tsx` | UI |
 | `src/steam.ts`, `src/menuPatch.tsx` | Update setting, launch interception, menu entry |
@@ -108,7 +108,7 @@ These rules bind Tasks 4 to 6:
 
 **Produces:** `find_libraries(steam_root: Path) -> list[Path]`; `find_games(library: Path) -> list[Game]`; `eligible_files(game: Game) -> list[FileEntry]` sorted by path, raising `UnknownUpdateTime`.
 
-- [ ] **Step 1: Failing tests:** manifest with quoted names and accents parses; Proton, Steam Linux Runtime and Steamworks Shared are excluded; an `installdir` that escapes `steamapps/common` is rejected; 1,048,575 bytes excluded and 1,048,576 included; mtime of `LastUpdated` included and one second later excluded; symlinks and hard links excluded; `LastUpdated` 0 raises.
+- [ ] **Step 1: Failing tests:** manifest with quoted names and accents parses; Proton, Steam Linux Runtime and Steamworks Shared are excluded; an `installdir` that escapes `steamapps/common` is rejected; 1,048,575 bytes excluded and 1,048,576 included; mtime of `LastUpdated` included and one second later excluded; symlinks and hard links excluded; `LastUpdated` 0 raises; a library on exFAT or NTFS is refused with a clear message, because those keep file times too coarsely.
 - [ ] **Step 2:** Implement, with a small VDF reader for quoted key/value and nested blocks.
 - [ ] **Step 3:** Tests pass. Commit.
 
@@ -150,12 +150,44 @@ Chunks hold the pieces' bytes back to back, so no tar is needed. Journal events 
 
 ### Task 7: Estimates and standalone restore
 
-**Files:** Create `estimate.py`, `restore_cli.py`, `tests/test_estimate.py`, `tests/test_restore_cli.py`.
+Two parts, built and reviewed one after the other.
 
-**Produces:** `Estimate(method: str, saved_bytes: int, compress_seconds: int, restore_seconds: int)`; `estimate(game, bin_dir, sample_bytes=256*1024*1024, slow_sample_bytes=32*1024*1024) -> list[Estimate]`; `worth_it(estimates, total) -> bool`, false when the best saving is under 5%; `install_restore_kit(store)`, called by `pack` and `continue_pack` after `started` and before the first deletion, which writes `restore.sh`, the engine files, any bundled tools and `README.txt` into `<store>/restore-kit/`, replacing what is there.
+#### Part A: Estimates
 
-- [ ] **Step 1: Failing tests:** random data gives under 5% savings and `worth_it` false; repetitive data gives over 50%; protected files count as unsaved; a game smaller than the sample works; `restore.sh` restores a packed game in a clean environment with the plugin folder absent.
-- [ ] **Step 2:** Implement. Sample 4 MB blocks spread by file size, and take time as the slower of tool speed and measured drive speed.
+**Files:** Create `estimate.py`, `tests/test_estimate.py`.
+
+**Produces:** `Estimate(method: str, saved_bytes: int, compress_seconds: int, restore_seconds: int)`; `estimate(game, files, bin_dir, progress, should_stop, sample_bytes=256*1024*1024, slow_sample_bytes=32*1024*1024) -> list[Estimate] | None`, in the order of `METHODS`, `None` when stopped; `worth_it(estimates, total) -> bool`, false when the best saving is under 5% of `total`.
+
+Decisions:
+- `files` is the list that `pack` would get, because choosing files is Task 3. Files that are not in it never count as saved. `total` is the size of the whole game.
+- Samples are 4 MB blocks spread over the files by size, the same ones on every call for the same files. The slow methods (`strong`, `maximum`) get a smaller sample, also spread over the whole game.
+- The time follows what the jobs really do: compressing reads, compresses and writes, then reads back, decompresses and compares. Restoring reads, decompresses and writes. Steps that run at the same time take as long as the slowest one; steps that follow each other add up.
+- A small sample keeps fewer threads busy than a 512 MB chunk does (xz and zstd split their work into blocks). The estimate corrects for that.
+- Drive speed is measured on the game's own drive, without being fooled by files that are still in memory. The write test uses a small temporary file that is always removed, also after a kill (at the next estimate or job), and never fills a nearly full drive: without room for it, the estimate goes on with a careful guess.
+- An estimate changes nothing else: no store, no journal, and the game's files are only read. It may run while no job runs for that game; otherwise `Busy`.
+- About 20 seconds on a Deck for all four methods.
+
+- [ ] **Step 1: Failing tests:** random data gives under 5% savings and `worth_it` false; repetitive data gives over 50%; protected files count as unsaved; a game smaller than the sample works, and so does an empty list; compressible files are not hidden by one huge incompressible file, nor the other way round; stopping returns `None` and leaves nothing behind; a killed estimate leaves nothing that a later job trips over; a drive without room for the write test still gives estimates; a file that vanishes or changes meanwhile gives an `EngineError`.
+- [ ] **Step 2:** Implement. Compare the estimates with real `pack` and `unpack` runs on at least 1 GB of mixed data on this computer, and write both down in the report. Aim: savings within 5 percentage points, times within a factor of 1.5.
+- [ ] **Step 3:** Tests pass. Commit.
+
+#### Part B: Restore kit
+
+**Files:** Create `kit.py`, `restore_cli.py`, `tests/test_restore_kit.py`. Modify `pack.py`.
+
+**Produces:** `install_restore_kit(store, bin_dir)` in `kit.py`, called by `pack` and `continue_pack` after `started` and before the first deletion, which writes `restore.sh`, the engine files, any bundled tools and `README.txt` into `<store>/restore-kit/`. A kit that is already complete and the same is left alone.
+
+Decisions:
+- `restore.sh` finds its game from its own place on the drive, so it works on a card mounted elsewhere, with the plugin and Decky gone. It uses the system's `python3`, runs with a clean environment, and writes nothing into the kit.
+- The restore deletes the store, and with it the kit that is running. Everything it needs is loaded before the work begins, and the shell script does not read on from a deleted file.
+- It restores whatever state the game is in: compressed, half compressed or half restored. It takes the same lock as the plugin.
+- It first says which game it will restore, and how much free space it needs and has, then shows progress. Ctrl+C stops it safely, and running it again continues.
+- Every `EngineError` ends in a plain sentence that says what to do next, without a traceback, and an exit status other than 0. Files that were kept are listed.
+- The kit is flushed before any original is deleted. A kill at any moment, also while an old kit is replaced, leaves the game restorable by the plugin.
+- `README.txt` says in plain words what the folder is, not to delete it, and how to run the script from Desktop Mode.
+
+- [ ] **Step 1: Failing tests:** `restore.sh` restores a packed game byte for byte in an empty environment, with the repository's engine not importable, from a library that was moved to a path with spaces, quotes and accents; the same for a half compressed and a half restored game; a bundled tool is used when the system has none; a conflict, a damaged chunk, a full drive, a busy game and a missing `python3` each give their sentence; Ctrl+C then a second run finishes; `pack` killed at every step of writing the kit can be continued and undone; the kit is on the drive before the first original is deleted.
+- [ ] **Step 2:** Implement.
 - [ ] **Step 3:** Tests pass. Commit.
 
 ### Task 8: Backend service
@@ -164,7 +196,7 @@ Chunks hold the pieces' bytes back to back, so no tar is needed. Journal events 
 
 **Produces**, callable from the frontend: `list_games()`, `get_estimates(appid)`, `compress(appid, method)`, `decompress(appid)`, `cancel()`, `resume(appid)`, `undo(appid)`, `delete_archive(appid)`, `set_game_running(running: bool)`, `get_saved_update_mode(appid)`, `save_update_mode(appid, mode)`. Events: `job_progress {appid, kind, done, total, seconds_left, state}`, `job_finished {appid, kind, ok, message}`, `library_changed`.
 
-- [ ] **Step 1: Failing tests:** two requests run one after the other; a running game pauses the job within about 1 MB of work, by blocking in `progress`, and it continues after; cancel undoes; jobs are refused with a reason when the manifest's `StateFlags` is not 4 (fully installed); an interrupted job is listed as paused at startup and does not start by itself; an absent library is listed as unavailable; `delete_archive` is refused while the game is still installed; a game uninstalled in Steam is listed as a leftover.
+- [ ] **Step 1: Failing tests:** two requests run one after the other; a running game pauses the job within about 1 MB of work, by blocking in `progress`, and it continues after; cancel undoes; jobs are refused with a reason when the manifest's `StateFlags` is not 4 (fully installed); an interrupted job is listed as paused at startup and does not start by itself; an absent library is listed as unavailable; `delete_archive` is refused while the game is still installed, except after a `Conflict` or `Damaged`, where it is offered as a separate choice that has to be confirmed (`discard_archive`); a game uninstalled in Steam is listed as a leftover; before compressing, the answer says how much free space a later restore will need. Do not promise that trying again will help when `Damaged` lists more than one chunk.
 - [ ] **Step 2:** Implement with one worker thread. `_unload` signals stop and returns within 2 seconds.
 - [ ] **Step 3:** Tests pass. Commit.
 
