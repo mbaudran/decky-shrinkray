@@ -338,9 +338,9 @@ def _user_agrees() -> bool:
 class StopRequest:
     """Turns Ctrl+C, or a closed window, into a safe stop.
 
-    The signals are blocked and a thread waits for them. A blocked signal stays
-    blocked in the programs that are started. So Ctrl+C, which a terminal sends
-    to all of them, can't end a decompressor and make a good chunk look damaged.
+    The signals are blocked and a thread waits for them. A decompressor runs in
+    a session of its own (methods.py), so that Ctrl+C, which a terminal sends to
+    every program in it, can't end one and make a good chunk look damaged.
     """
 
     def __init__(self) -> None:

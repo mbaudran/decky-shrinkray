@@ -184,6 +184,9 @@ def _running(tool: str, command: list, stdin):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            # Out of reach of a terminal's Ctrl+C. Blocking it is not enough:
+            # xz unblocks it, and then ends as if the chunk were damaged.
+            start_new_session=True,
         )
     except (FileNotFoundError, PermissionError) as error:
         raise ToolMissing(f"{tool} cannot be run: {error}") from error

@@ -3,6 +3,7 @@ import gc
 import os
 import random
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -297,3 +298,36 @@ def test_missing_tool(bin_dir, tmp_path):
         compress(method, [b"abc"], tmp_path / "c", bin_dir)
     with pytest.raises(ToolMissing):
         list(decompress(method, tmp_path / "c", bin_dir))
+
+
+READ_DURING_CTRL_C = """
+import os, signal, sys, time
+from pathlib import Path
+from shrinkray_engine.methods import METHODS, decompress
+
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+blocks = decompress(METHODS[sys.argv[1]], Path(sys.argv[2]), None)
+size = len(next(blocks))
+os.killpg(os.getpgrp(), signal.SIGINT)
+time.sleep(0.2)
+print(size + sum(len(block) for block in blocks))
+"""
+
+
+@pytest.mark.parametrize("method_id", METHOD_IDS)
+def test_ctrl_c_does_not_reach_the_tool(method_id, tmp_path):
+    """A terminal sends it to every program in its group, and xz unblocks it.
+
+    The tool can't be done yet when it comes: nobody has read its output.
+    """
+    path = tmp_path / "chunk"
+    compress(METHODS[method_id], pieces_of(DATA), path, None)
+    result = subprocess.run(
+        [sys.executable, "-c", READ_DURING_CTRL_C, method_id, str(path)],
+        env={**os.environ, "PYTHONPATH": str(Path(methods.__file__).parent.parent)},
+        start_new_session=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.stdout == f"{len(DATA)}\n", result.stderr
