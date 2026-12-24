@@ -3,6 +3,8 @@
 import os
 import pty
 import re
+import select
+import shlex
 import shutil
 import signal
 import stat
@@ -157,6 +159,8 @@ def test_restores_whatever_the_state(  # noqa: F811
     assert_restored(game, data, before)
     assert "Fake Game" in text and "100%" in text and "restored" in text
     assert "free space" in text
+    # Also the last word after a conflict was settled by moving files away.
+    assert "If Steam updated the game" in text and "Verify integrity" in text
 
 
 @pytest.mark.parametrize("method", ["balanced", "strong", "maximum"])
@@ -325,7 +329,9 @@ def assert_refused(game, programs, *words):
 def test_conflict(packed, programs):  # noqa: F811
     game, *_ = packed
     rewrite(game.install_dir / SPLIT, FOREIGN, OLD + 5)
-    assert_refused(game, programs, SPLIT, "Move", str(game.install_dir))
+    text = assert_refused(game, programs, SPLIT, "Move", str(game.install_dir))
+    # The newer file is from an update that the other files don't have.
+    assert text.index("start this again") < text.index("Verify integrity")
     assert on_disk(game) == {SPLIT: FOREIGN}
 
 
@@ -423,6 +429,8 @@ def test_kept_files_are_listed(packed, programs):  # noqa: F811
     status, text = run_kit(game, programs)
     assert status == 0
     assert SPLIT in text and "kept" in text
+    assert "Done. Fake Game is restored" not in text
+    assert "Before you play" in text and "Verify integrity" in text
     assert on_disk(game)[SPLIT] == FOREIGN
 
 
@@ -478,6 +486,7 @@ def test_other_errors_say_what_to_do(error, words):
     text = restore_cli.explain(error, "/the/game")
     assert words in text
     assert "start this again" in text.lower()
+    assert ("Verify integrity" in text) == isinstance(error, SourceChanged)
 
 
 # Stopping, and a terminal
@@ -503,6 +512,7 @@ def test_stopped_and_started_again(packed, slow_lz4, number):  # noqa: F811
     text = child.communicate(timeout=60)[0].decode()
     assert child.returncode == 130, text
     assert "Stopped" in text and "again" in text and "damaged" not in text
+    assert "may be missing" in text  # not that they are: it can stop early
     assert "Traceback" not in text
     assert state(game) is State.RESTORING
     assert set(on_disk(game)) < set(data)
@@ -530,6 +540,47 @@ def test_stop_spares_the_tool_of_the_last_chunk(  # noqa: F811
     assert child.returncode == 130 and "Stopped" in text, text
     assert run_kit(game, slow_lz4)[0] == 0
     assert on_disk(game) == data
+
+
+def test_every_signal_gets_an_answer(packed, programs, tmp_path):  # noqa: F811
+    """The tool waits, so the job can't be over before the last signal."""
+    game, data, before = packed
+    go_on = tmp_path / "go on"
+    tool = programs / "lz4"
+    wait = f'while [ ! -e "{go_on}" ]; do /bin/sleep 0.05; done\nexec'
+    tool.write_text(tool.read_text().replace("exec", wait))
+    child = start(kit_of(game) / "restore.sh", programs, start_new_session=True)
+    text = b""
+
+    def read_until(words):
+        nonlocal text
+        while words not in text:
+            assert select.select([child.stdout], [], [], 10)[0], text
+            more = os.read(child.stdout.fileno(), 1024)
+            assert more, text
+            text += more
+
+    try:
+        while not store_events(game, "unpack"):
+            assert child.poll() is None
+            time.sleep(0.02)
+        os.killpg(child.pid, signal.SIGINT)
+        read_until(b"Stopping safely")
+        for number in (signal.SIGINT, signal.SIGHUP):
+            os.killpg(child.pid, number)
+            read_until(b"Still stopping")
+            text = text.replace(b"Still stopping", b"")
+        assert child.poll() is None
+    finally:
+        go_on.touch()
+    text += child.communicate(timeout=60)[0]
+    assert child.returncode == 130 and b"Stopped" in text, text
+    assert run_kit(game, programs)[0] == 0
+    assert_restored(game, data, before)
+
+
+def store_events(game, job):
+    return [e for e in Store(store_dir(game)).events() if e.get("job") == job]
 
 
 @pytest.mark.parametrize("answer", ["Enter", "Ctrl+C", "Ctrl+D"])
@@ -566,7 +617,8 @@ def test_asks_first_in_a_terminal(packed, programs, answer):  # noqa: F811
         assert b"100%" in text
         assert_restored(game, data, before)
     else:
-        assert status != 0
+        assert status == 130
+        assert b"Nothing was changed" in text
         assert snapshot(store_dir(game)) == there
 
 
@@ -647,6 +699,30 @@ def test_same_kit_is_left_alone_and_another_is_replaced(packed):  # noqa: F811
         assert is_complete(kit) and not kit.is_symlink()
         names = {"manifest.json", JOURNAL, RESTORE_KIT}
         assert {n for n in os.listdir(store.path) if ".lz4" not in n} == names
+
+
+def test_moved_drive_does_not_make_the_kit_another(  # noqa: F811
+    small, entries, monkeypatch
+):
+    """Or a full drive would stop a job that only has files left to delete."""
+    game, _ = small
+    run(game, entries(game), should_stop=stop_after(2))
+    game = moved(game)
+    there = snapshot(kit_of(game))
+    with monkeypatch.context() as patch:
+        patch.setattr(kit_module, "write_new", full_disk)
+        assert pack_again(game).completed
+    assert snapshot(kit_of(game)) == there
+
+    readme = kit_of(game) / "README.txt"
+    readme.write_text(readme.read_text().replace("DON'T DELETE", "DELETE"))
+    install_restore_kit(Store(store_dir(game)), None)
+    assert "DON'T DELETE" in readme.read_text()
+    assert moved_script(game) in readme.read_text()
+
+
+def moved_script(game):
+    return shlex.quote(str(kit_of(game) / "restore.sh"))
 
 
 def test_kit_is_on_the_drive_before_the_first_deletion(  # noqa: F811

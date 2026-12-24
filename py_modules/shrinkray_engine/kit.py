@@ -118,7 +118,8 @@ HOW TO RESTORE THE GAME
 
 The script shows how much free space it needs before it starts. Ctrl+C stops
 it safely, and starting it again goes on where it was. At the end, this folder
-is gone and the game can be played.
+is gone and the game is back. If Steam updated it while it was compressed, let
+Steam verify its files before you play. The script tells how.
 
 
 IF KONSOLE SAYS "NO SUCH FILE OR DIRECTORY"
@@ -148,7 +149,7 @@ def install_restore_kit(store: Store, bin_dir: Optional[Path]) -> None:
     """
     kit = store.path / RESTORE_KIT
     files = kit_files(store, store.read_manifest(), bin_dir)
-    if _is_same(kit, files):
+    if _is_same(kit, files, _quoted_script(store)):
         return
     new = store.temporary()
     try:
@@ -184,11 +185,10 @@ def kit_size(store: Store, manifest: dict, bin_dir: Optional[Path]) -> int:
 
 def kit_files(store: Store, manifest: dict, bin_dir: Optional[Path]) -> dict:
     """Map the relative path of each file of the kit to its (bytes, mode)."""
-    script = os.path.abspath(store.path / RESTORE_KIT / "restore.sh")
     readme = README.format(
         name=printable(manifest["name"]),
         appid=manifest["appid"],
-        script=shlex.quote(script),
+        script=_quoted_script(store),
     )
     files = {
         "restore.sh": (RESTORE_SH.encode(), 0o755),
@@ -215,15 +215,37 @@ def printable(text: str) -> str:
     return "".join(char if char.isprintable() else "?" for char in text)
 
 
-def _is_same(kit: Path, files: dict) -> bool:
-    """Whether a kit has all these files. Others in it do no harm."""
+def _quoted_script(store: Store) -> str:
+    """The full path of restore.sh, as it has to be typed in a shell."""
+    return shlex.quote(os.path.abspath(store.path / RESTORE_KIT / "restore.sh"))
+
+
+def _is_same(kit: Path, files: dict, script: str) -> bool:
+    """Whether a kit has all these files. Others in it do no harm.
+
+    The path in the README does not count. A card may be mounted elsewhere now,
+    and a full drive has no room to write the kit again. The README tells what
+    to do when its path is out of date.
+    """
     if kit.is_symlink():
         return False
     try:
         return all(
             stat.S_IMODE(os.lstat(kit / name).st_mode) == mode
-            and (kit / name).read_bytes() == data
+            and _is_same_text((kit / name).read_bytes(), data, script)
             for name, (data, mode) in files.items()
         )
     except OSError:
         return False
+
+
+def _is_same_text(there: bytes, wanted: bytes, script: str) -> bool:
+    """Whether two files are the same, but for another path in place of script."""
+    before, path, after = wanted.partition(script.encode("utf-8", "surrogateescape"))
+    if not path:
+        return there == wanted
+    return (
+        len(there) > len(before) + len(after)
+        and there.startswith(before)
+        and there.endswith(after)
+    )

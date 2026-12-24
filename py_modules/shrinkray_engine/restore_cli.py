@@ -99,7 +99,7 @@ def _restore(store: Store, bundled: Path, kept: list) -> int:
         "Close the game first. If Steam is updating it, wait until that is done."
     )
     if not _user_agrees():
-        say("Nothing was changed.")
+        say("\nNothing was changed.")
         return STOPPED
     stop = StopRequest()
     stop.listen()
@@ -116,11 +116,20 @@ def _restore(store: Store, bundled: Path, kept: list) -> int:
     _list_kept(kept)
     if not completed:
         say(
-            "Stopped. Nothing is lost, but the game can't be played yet.\n"
-            "Start this again to go on."
+            "Stopped. Nothing is lost. Start this again to go on with the restore.\n"
+            "Until it is done, files of the game may be missing."
         )
         return STOPPED
-    say(f"Done. {name} is restored.")
+    if kept:
+        say(
+            f"Done. Everything else of {name} is restored. Its files may be from "
+            f"different versions of the game. Before you play: {VERIFY}"
+        )
+    else:
+        say(
+            f"Done. {name} is restored.\n"
+            f"If Steam updated the game while it was compressed: {VERIFY}"
+        )
     return DONE
 
 
@@ -212,13 +221,17 @@ def explain(error: EngineError, folder: str) -> str:
             f"{_listed('Other files are where the game files belong:', error.paths)}\n"
             f"They are in {folder}\n"
             "Nothing was overwritten. Move these files to a place outside the "
-            "game's folder, then start this again."
+            "game's folder, then start this again. If Steam updated the game "
+            "while it was compressed, these are newer files, and the restored "
+            "ones will be older. So once the restore is done, and before you "
+            f"play: {VERIFY}"
         )
     if isinstance(error, SourceChanged):
         return (
             f"This file changed during the restore: {printable(error.path)}\n"
             "Close the game, wait until Steam is done with it, then start this "
-            "again."
+            "again. If Steam was updating the game, some files may be older than "
+            f"others. So once the restore is done, and before you play: {VERIFY}"
         )
     if isinstance(error, Damaged):
         heading = "Some compressed files can't be read. These files are not back:"
@@ -268,7 +281,7 @@ def _list_kept(kept: list) -> None:
             "These files were kept as they are. They are not the ones that were "
             "compressed, and those can't be given back:"
         )
-        say(f"{_listed(heading, kept)}\nIf the game doesn't work: {VERIFY}")
+        say(_listed(heading, kept))
 
 
 class ProgressLine:
@@ -313,7 +326,13 @@ def _user_agrees() -> bool:
     if not (os.isatty(0) and os.isatty(1)):
         return True
     say("To start, press Enter. To leave everything as it is, press Ctrl+C.")
-    return sys.stdin.readline() != ""
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        return sys.stdin.readline() != ""
+    except KeyboardInterrupt:
+        return False
+    finally:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 
 class StopRequest:
@@ -335,6 +354,9 @@ class StopRequest:
         signal.sigwait(STOP_SIGNALS)
         self.asked.set()
         say("\nStopping safely. This can take a moment.")
+        while True:  # a signal that nobody waits for would get no answer
+            signal.sigwait(STOP_SIGNALS)
+            say("\nStill stopping. Please wait, so that nothing has to be redone.")
 
 
 @contextmanager
