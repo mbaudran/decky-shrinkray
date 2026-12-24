@@ -10,6 +10,8 @@ import threading
 import time
 
 import pytest
+import shrinkray_events as events_module
+import shrinkray_library as library_module
 import shrinkray_messages as messages
 import shrinkray_service as service_module
 from fake_steam import FakeSteam, listed
@@ -56,7 +58,7 @@ FILES = {"a.pak": body(1), "data/b.pak": body(2), "data/c.pak": body(3, 3 * MB +
 def quick(monkeypatch):
     """No waiting, and a drive that is never full."""
     monkeypatch.setattr(service_module, "EVENT_GAP", 0)
-    monkeypatch.setattr(service_module, "LOOK_DELAY", 0)
+    monkeypatch.setattr(library_module, "LOOK_DELAY", 0)
     monkeypatch.setattr(estimate_module, "SAMPLE_BLOCK", 64 * KB)
     monkeypatch.setattr(estimate_module, "WRITE_TEST", MB)
     monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(99 * GB, 0, 99 * GB))
@@ -1012,7 +1014,7 @@ def test_an_app_manifest_that_is_replaced_makes_no_leftover(
     packed, monkeypatch, gone_at
 ):
     """Steam may delete the old one just before it writes the new one."""
-    real = service_module.scan_library
+    real = library_module.scan_library
     looks = []
 
     def scan(library):
@@ -1026,23 +1028,23 @@ def test_an_app_manifest_that_is_replaced_makes_no_leftover(
             if aside.exists():
                 aside.rename(packed.app_manifest())
 
-    monkeypatch.setattr(service_module, "scan_library", scan)
+    monkeypatch.setattr(library_module, "scan_library", scan)
     assert packed.entry(among="leftovers") is None
     assert packed.entry()["state"] == "compressed"
 
 
 def test_an_app_manifest_seen_by_any_look_makes_no_leftover(packed, monkeypatch):
-    real = service_module.scan_library
+    real = library_module.scan_library
     looks = []
 
     def scan(library):
         looks.append(library)
         packed.app_manifest().write_text('"AppSt')
-        if len(looks) == service_module.LOOKS:
+        if len(looks) == library_module.LOOKS:
             packed.app_manifest().unlink()
         return real(library)
 
-    monkeypatch.setattr(service_module, "scan_library", scan)
+    monkeypatch.setattr(library_module, "scan_library", scan)
     assert packed.entry(among="leftovers") is None
 
 
@@ -1050,7 +1052,7 @@ def test_a_folder_that_cannot_be_read_makes_no_leftover(packed, monkeypatch):
     def refuse(library):
         raise DriveError("bad")
 
-    monkeypatch.setattr(service_module, "scan_library", refuse)
+    monkeypatch.setattr(library_module, "scan_library", refuse)
     assert packed.entry(among="leftovers") is None
     assert packed.state() == "unavailable"
     assert not packed.service.delete_archive(GAME)["ok"]
@@ -1604,7 +1606,7 @@ class Clock:
 
 def test_events_are_limited_and_the_last_one_arrives():
     clock = Clock()
-    events = service_module.Events(clock, logging.getLogger("test"), gap=0.05)
+    events = events_module.Events(clock, logging.getLogger("test"), gap=0.05)
     events.start()
     for number in range(2000):
         events.progress({"done": number})
@@ -1621,7 +1623,7 @@ def test_events_are_limited_and_the_last_one_arrives():
 
 def test_the_last_progress_arrives_when_nothing_follows():
     clock = Clock()
-    events = service_module.Events(clock, logging.getLogger("test"), gap=0.02)
+    events = events_module.Events(clock, logging.getLogger("test"), gap=0.02)
     events.start()
     events.progress({"done": 1})
     events.progress({"done": 2})

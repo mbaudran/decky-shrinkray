@@ -11,24 +11,17 @@ Three kinds of threads meet here:
 
 self.changed guards everything they share, and tells when it changed. It is never
 held while a drive is read or written, or a slow drive would block Decky's loop.
-
-What is on the drive always decides what state a game is in. The settings only
-remember what can't be seen there: the names of the games on a card that is not
-in the Deck, and which version of a game was compressed.
 """
 
 import functools
-import json
 import logging
-import os
 import shutil
 import threading
 import time
 from collections import deque
-from contextlib import suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Optional
 
 import shrinkray_messages as messages
 from shrinkray_engine.control import Progress, ShouldStop
@@ -36,7 +29,6 @@ from shrinkray_engine.estimate import estimate, worth_it
 from shrinkray_engine.methods import METHODS, find_tool
 from shrinkray_engine.model import (
     AlreadyPacked,
-    AppManifestUnreadable,
     BadStore,
     Busy,
     Conflict,
@@ -45,50 +37,44 @@ from shrinkray_engine.model import (
     Game,
     NoSpace,
     ToolFailed,
-    UnsafePath,
 )
 from shrinkray_engine.pack import CHUNK_SIZE, pack, room_to_begin
 from shrinkray_engine.recover import (
     State,
     clean_trash,
     discard_archive,
-    inspect,
     resume,
     undo,
 )
-from shrinkray_engine.scan import (
-    LibraryScan,
-    candidate_files,
-    check_files,
-    find_libraries,
-    read_game,
-    scan_library,
-)
-from shrinkray_engine.space import expected_space, space_needed
-from shrinkray_engine.store import Store, store_dir, stored_appids
+from shrinkray_engine.scan import candidate_files, check_files
+from shrinkray_engine.space import expected_space
+from shrinkray_engine.store import Store, store_dir
 from shrinkray_engine.unpack import unpack
+from shrinkray_events import EVENT_GAP, Events, sendable
+from shrinkray_library import (
+    Found,
+    Survey,
+    as_list,
+    away_entry,
+    compresses_next,
+    free_space,
+    libraries_of,
+    list_entry,
+    mark_occupied,
+    notes_of,
+    read_game_patiently,
+    refusal_of,
+    refused_by_steam,
+    same_place,
+    saved_bytes,
+    state_of,
+    survey,
+)
+from shrinkray_settings import Settings, known_mode
 
-EVENT_GAP = 0.25  # seconds between two job_progress events
 STEAM_LOOK = 5.0  # seconds between two looks at a game's app manifest
-LOOKS = 3  # how often to look before a game counts as uninstalled
-LOOK_DELAY = 0.05  # seconds in between
 PACE_WINDOW = 30.0  # seconds of work that the time left is judged by
 PACE_LEAST = 3.0
-
-READY = 4  # Steam's StateFlags for a game that is installed, with nothing to do
-BUSY = (
-    0x100  # an update is running
-    | 0x400  # an update has started
-    | 0x800  # uninstalling
-    | 0x10000
-    | 0x20000  # validating
-    | 0x80000
-    | 0x100000  # downloading
-    | 0x200000  # staging
-    | 0x400000  # committing
-)
-
-UNFINISHED = {State.PACKING: "compress", State.RESTORING: "restore"}
 
 
 class Refused(Exception):
@@ -118,225 +104,6 @@ def answers(call: Callable) -> Callable:
             return {"ok": False, "message": messages.UNEXPECTED}
 
     return answer
-
-
-def sendable(value):
-    """The same with only real text in it.
-
-    The name of a file or game need not be UTF-8, but Decky encodes every answer
-    as such. It would never send one that can't be encoded.
-    """
-    if isinstance(value, str):
-        return value.encode("utf-8", "replace").decode("utf-8")
-    if isinstance(value, dict):
-        return {key: sendable(each) for key, each in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [sendable(each) for each in value]
-    return value
-
-
-# What the settings remember
-
-
-class Settings:
-    """The plugin's notes, in one file that is replaced in a single step.
-
-    games holds, by app id, the name and library of each game that has compressed
-    files, the depots it had when that began (None if unknown), and the problem
-    its last job ended with, as {"kind", "message"} or None.
-    """
-
-    def __init__(self, path: Path, log: logging.Logger):
-        self.path = Path(path)
-        self.log = log
-        self.lock = threading.Lock()
-        self._games = {}
-        self._modes = {}
-        self._load()
-
-    def _load(self) -> None:
-        """Take what makes sense, and leave out the rest."""
-        try:
-            data = json.loads(self.path.read_bytes())
-        except FileNotFoundError:
-            return
-        except (OSError, ValueError, RecursionError) as error:
-            self.log.warning("the settings can't be read: %r", error)
-            return
-        for name, take in (("games", _known_game), ("update_modes", _known_mode)):
-            part = data.get(name) if isinstance(data, dict) else None
-            for key, value in part.items() if isinstance(part, dict) else ():
-                value = take(value)
-                if key.isascii() and key.isdigit() and value is not None:
-                    (self._games if name == "games" else self._modes)[int(key)] = value
-
-    def games(self) -> dict:
-        with self.lock:
-            return dict(self._games)
-
-    def replace_game(
-        self, appid: int, old: Optional[dict], new: Optional[dict]
-    ) -> None:
-        """Change what is known of a game, unless someone else did so meanwhile."""
-        with self.lock:
-            if self._games.get(appid) != old or old == new:
-                return
-            if new is None:
-                del self._games[appid]
-            else:
-                self._games[appid] = new
-            self._save_or_log()
-
-    def set_game(self, appid: int, new: Optional[dict]) -> None:
-        self.replace_game(appid, self.games().get(appid), new)
-
-    def mode(self, appid: int) -> Optional[int]:
-        with self.lock:
-            return self._modes.get(appid)
-
-    def save_mode(self, appid: int, mode: int) -> int:
-        """Keep a mode, unless there is one already, and return what is kept."""
-        with self.lock:
-            if appid not in self._modes:
-                self._modes[appid] = mode
-                try:
-                    self._save()
-                except OSError:
-                    del self._modes[appid]
-                    raise
-            return self._modes[appid]
-
-    def clear_mode(self, appid: int) -> None:
-        with self.lock:
-            if self._modes.pop(appid, None) is not None:
-                self._save_or_log()
-
-    def _save_or_log(self) -> None:
-        try:
-            self._save()
-        except OSError as error:
-            self.log.error("the settings can't be saved: %r", error)
-
-    def _save(self) -> None:
-        data = {
-            "version": 1,
-            "games": {str(key): value for key, value in self._games.items()},
-            "update_modes": {str(key): value for key, value in self._modes.items()},
-        }
-        folder = self.path.parent
-        os.makedirs(folder, exist_ok=True)
-        temporary = self.path.with_name(self.path.name + ".tmp")
-        with open(temporary, "wb") as file:
-            file.write(json.dumps(data, indent=1).encode("ascii"))
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, self.path)
-        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
-def _known_game(value) -> Optional[dict]:
-    if not isinstance(value, dict):
-        return None
-    name, library = value.get("name"), value.get("library")
-    if (
-        not isinstance(name, str)
-        or not isinstance(library, str)
-        or not os.path.isabs(library)
-        or "\0" in library
-    ):
-        return None
-    depots = value.get("depots")
-    if not isinstance(depots, list) or not all(
-        isinstance(each, list) and list(map(type, each)) == [int, int]
-        for each in depots
-    ):
-        depots = None
-    problem = value.get("problem")
-    if (
-        not isinstance(problem, dict)
-        or problem.get("kind") not in ("conflict", "damaged", "stopped")
-        or not isinstance(problem.get("message"), str)
-    ):
-        problem = None
-    return {"name": name, "library": library, "depots": depots, "problem": problem}
-
-
-def _known_mode(value) -> Optional[int]:
-    return value if type(value) is int and value >= 0 else None
-
-
-# Events
-
-
-class Events:
-    """Sends events in order, on a thread of its own.
-
-    Of the progress events, only the latest is kept while the one before was sent
-    less than gap seconds ago. It is sent as soon as that time is over, so the
-    last one always arrives.
-    """
-
-    PROGRESS = "job_progress"
-
-    def __init__(
-        self, emit: Callable[[str, dict], None], log: logging.Logger, gap: float
-    ):
-        self.emit = emit
-        self.log = log
-        self.gap = gap
-        self.waiting = deque()
-        self.changed = threading.Condition()
-        self.next_progress = 0.0
-        self.stopping = False
-        self.thread = threading.Thread(target=self._run, daemon=True, name="events")
-
-    def start(self) -> None:
-        self.thread.start()
-
-    def stop(self) -> None:
-        with self.changed:
-            self.stopping = True
-            self.changed.notify_all()
-
-    def progress(self, data: dict) -> None:
-        with self.changed:
-            if self.waiting and self.waiting[-1][0] == self.PROGRESS:
-                self.waiting.pop()
-            self._add(self.PROGRESS, data)
-
-    def send(self, name: str, data: dict) -> None:
-        with self.changed:
-            self._add(name, data)
-
-    def _add(self, name: str, data: dict) -> None:
-        self.waiting.append((name, data))
-        self.changed.notify_all()
-
-    def _run(self) -> None:
-        while (event := self._next()) is not None:
-            name, data = event
-            try:
-                self.emit(name, sendable(data))
-            except Exception as error:
-                self.log.warning("the event %s was not sent: %r", name, error)
-
-    def _next(self) -> Optional[tuple]:
-        with self.changed:
-            while not self.stopping:
-                left = None
-                if self.waiting:
-                    if self.waiting[0][0] != self.PROGRESS:
-                        return self.waiting.popleft()
-                    left = self.next_progress - time.monotonic()
-                    if left <= 0:
-                        self.next_progress = time.monotonic() + self.gap
-                        return self.waiting.popleft()
-                self.changed.wait(left)
-            return None
 
 
 # Jobs
@@ -406,102 +173,6 @@ class Job:
             "state": "paused" if self.paused_by else "working",
             "paused_by": self.paused_by,
         }
-
-
-# What is on the drives
-
-
-@dataclass(frozen=True)
-class Found:
-    """A game that is installed, or whose compressed files are there.
-
-    state is None if ShrinkRay's notes about it are damaged.
-    """
-
-    game: Game
-    state: Optional[State]
-    remembered: Optional[dict] = None  # what the settings know of its archive
-    shares_with: Optional[str] = None  # another game in the same install folder
-    is_leftover: bool = False
-    is_readable: bool = True  # Steam's app manifest
-
-    @property
-    def name(self) -> str:
-        return self.game.name
-
-    @property
-    def has_archive(self) -> bool:
-        return self.state is not State.NONE
-
-    @property
-    def updated(self) -> bool:
-        """Whether Steam has another version than the one that was compressed."""
-        depots = self.remembered and self.remembered["depots"]
-        return (
-            depots is not None
-            and self.has_archive
-            and self.is_readable
-            and not self.is_leftover
-            and _as_list(self.game.depots) != depots
-        )
-
-    @property
-    def problem(self) -> Optional[dict]:
-        return self.remembered["problem"] if self.remembered else None
-
-    def has_problem(self, *kinds: str) -> bool:
-        return self.problem is not None and self.problem["kind"] in kinds
-
-
-@dataclass(frozen=True)
-class Survey:
-    games: dict  # app id -> Found
-    leftovers: dict  # app id -> Found
-    away: dict  # app id -> what the settings know of a game on a missing drive
-    remembered: dict  # the settings, as they were before the drives were read
-
-
-def _as_list(depots: Iterable) -> list:
-    return [list(depot) for depot in depots]
-
-
-def _notes(game: Game, depots: Optional[list], problem: Optional[dict] = None) -> dict:
-    return {
-        "name": game.name,
-        "library": str(game.library),
-        "depots": depots,
-        "problem": problem,
-    }
-
-
-def _same_place(one, other) -> bool:
-    return os.path.realpath(one) == os.path.realpath(other)
-
-
-def state_of(game: Game) -> Optional[State]:
-    """The state of a game's store, or None if it is damaged."""
-    try:
-        return inspect(store_dir(game))
-    except BadStore:
-        return None
-    except EngineError:
-        return State.UNAVAILABLE
-
-
-def refused_by_steam(game: Game, compresses: bool) -> Optional[str]:
-    """Why Steam's state of a game does not allow to work on it now."""
-    if game.state_flags & BUSY:
-        return messages.steam_is_busy(game.name)
-    if compresses and game.state_flags != READY:
-        return messages.steam_has_plans(game.name)
-    return None
-
-
-def compresses_next(call: str, state: Optional[State]) -> bool:
-    """Whether a call will compress the game, not restore it."""
-    if call in ("resume", "undo"):
-        return (call == "resume") == (state is State.PACKING)
-    return call == "compress"
 
 
 class Service:
@@ -577,16 +248,16 @@ class Service:
         for found in (*survey.games.values(), *survey.leftovers.values()):
             library = found.game.library
             if library not in free:
-                free[library] = _free_space(library)
-            entry = self._entry(found, found.game.appid in running, free[library])
+                free[library] = free_space(library)
+            entry = list_entry(found, found.game.appid in running, free[library])
             if found.is_leftover:
                 entry["state"] = "leftover"
             elif job and job["appid"] == entry["appid"]:
-                self._occupied(entry, job["state"])
+                mark_occupied(entry, job["state"])
             elif any(each["appid"] == entry["appid"] for each in queue):
-                self._occupied(entry, "queued")
+                mark_occupied(entry, "queued")
             entries.append(entry)
-        away = [_away_entry(appid, notes) for appid, notes in survey.away.items()]
+        away = [away_entry(appid, notes) for appid, notes in survey.away.items()]
         games = [entry for entry in entries if entry["state"] != "leftover"] + away
         return {
             "games": sorted(games, key=lambda entry: entry["name"].casefold()),
@@ -594,50 +265,6 @@ class Service:
             "job": job,
             "queue": queue,
         }
-
-    def _entry(self, found: Found, is_running: bool, free: Optional[int]) -> dict:
-        refusals = {
-            call: self._refusal(call, found, is_running)
-            for call in ("compress", "decompress", "resume", "undo", "delete")
-        }
-        entry = {
-            "appid": found.game.appid,
-            "name": found.name,
-            "size": found.game.size,
-            "state": _state_name(found),
-            "unfinished": UNFINISHED.get(found.state),
-            "saved_bytes": 0,
-            "method": None,
-            "can_compress": refusals["compress"] is None,
-            "can_restore": refusals["decompress"] is None,
-            "can_resume": refusals["resume"] is None,
-            "can_undo": refusals["undo"] is None,
-            "can_delete": refusals["delete"] is None,
-            "updated": found.updated,
-            "problem": None,
-            "reason": _reason(found, refusals),
-            "restore_needs": None,
-            "free": free,
-        }
-        if found.has_archive and found.has_problem("conflict", "damaged"):
-            entry["problem"] = found.problem["kind"]
-        if found.state in (State.PACKED, State.PACKING, State.RESTORING):
-            store = Store(store_dir(found.game))
-            # A job may be changing the store right now.
-            with suppress(EngineError, OSError):
-                entry["method"] = store.read_manifest()["method"]
-                if found.state is State.PACKED:
-                    entry["saved_bytes"] = _saved_bytes(store)
-                if not found.is_leftover:
-                    entry["restore_needs"] = space_needed(store)
-        return entry
-
-    @staticmethod
-    def _occupied(entry: dict, state: str) -> None:
-        entry["state"] = state
-        entry["reason"] = None
-        for call in ("compress", "restore", "resume", "undo", "delete"):
-            entry[f"can_{call}"] = False
 
     # Calls: estimates
 
@@ -699,7 +326,7 @@ class Service:
             ],
             "worth_it": worth_it(estimates, game.size),
             "total": total,
-            "free": _free_space(game.library),
+            "free": free_space(game.library),
             "missing_lists": len(candidates.missing_lists),
         }
 
@@ -773,7 +400,7 @@ class Service:
             self._refuse_if_taken(appid)
         survey = self._survey()
         found = survey.leftovers.get(appid) or self._find(survey, appid)
-        refusal = self._refusal("delete", found, self._is_running(appid))
+        refusal = refusal_of("delete", found, self._is_running(appid))
         if refusal:
             raise Refused(refusal)
         try:
@@ -810,7 +437,7 @@ class Service:
         Because later, Steam has the one that the plugin set.
         """
         appid = _checked_appid(appid)
-        if _known_mode(mode) is None:
+        if known_mode(mode) is None:
             raise Refused(messages.BAD_MODE)
         try:
             return {"mode": self.settings.save_mode(appid, mode)}
@@ -843,7 +470,7 @@ class Service:
     ) -> Found:
         """The game, if the call is allowed for it right now."""
         found = self._find(self._survey(), appid)
-        refusal = self._refusal(call, found, self._is_running(appid))
+        refusal = refusal_of(call, found, self._is_running(appid))
         if refusal:
             raise Refused(refusal)
         restores = not compresses_next(call, found.state)
@@ -862,132 +489,10 @@ class Service:
             raise Refused(messages.unavailable(survey.away[appid]["name"]))
         raise Refused(messages.not_installed("this game"))
 
-    @staticmethod
-    def _refusal(call: str, found: Found, is_running: bool) -> Optional[str]:
-        """Why a call is not allowed for a game, or None if it is.
-
-        The game list, the calls and the start of every job ask this.
-        """
-        name, state = found.name, found.state
-        if state is State.UNAVAILABLE:
-            return messages.unavailable(name)
-        if not found.is_readable:
-            return messages.explain(AppManifestUnreadable(), name, call)
-        if is_running:
-            return messages.running(name)
-        if call == "delete":
-            if not found.has_archive:
-                return messages.no_archive(name)
-            may_go = (
-                found.is_leftover
-                or state is None
-                or found.updated
-                or found.has_problem("conflict", "damaged")
-            )
-            return None if may_go else messages.keep_archive(name)
-        if found.is_leftover:
-            return messages.leftover(name)
-        if state is None:
-            return messages.damaged_notes(name)
-        if call == "compress":
-            if state is State.PACKED:
-                return messages.already_compressed(name)
-            if state is not State.NONE:
-                return messages.interrupted(name, state)
-        elif call == "decompress":
-            if state is State.NONE:
-                return messages.not_compressed(name)
-            if state is not State.PACKED:
-                return messages.interrupted(name, state)
-        elif state not in UNFINISHED:
-            return messages.nothing_unfinished(name)
-        compresses = compresses_next(call, state)
-        refusal = refused_by_steam(found.game, compresses)
-        if refusal is None and compresses:
-            if found.updated:
-                return messages.updated_unfinished(name)
-            if found.shares_with is not None:
-                return messages.shared_folder(name, found.shares_with)
-        return refusal
-
-    # Reading the drives
+    # The drives
 
     def _survey(self) -> Survey:
-        """Every game that Steam has, and everything that is compressed."""
-        remembered = self.settings.games()
-        games, leftovers = {}, {}
-        for library in self._libraries(remembered):
-            try:
-                scan, stored = self._look_at(library)
-            except EngineError as error:
-                self.log.warning("the library %r can't be read: %r", library, error)
-                continue
-            for game in scan.games:
-                state = state_of(game) if game.appid in stored else State.NONE
-                notes = _notes_about(game, state, remembered)
-                before = games.get(game.appid)
-                if before is None or not before.has_archive:
-                    games[game.appid] = Found(game, state, notes)
-            known = {game.appid for game in scan.games}
-            for appid in set(stored) - known:
-                game = _stored_game(library, appid, remembered)
-                state = state_of(game)
-                notes = _notes_about(game, state, remembered)
-                if state is State.NONE:
-                    continue
-                if appid not in scan.listed:
-                    leftovers[appid] = Found(game, state, notes, is_leftover=True)
-                elif appid in scan.unreadable:
-                    games[appid] = Found(game, state, notes, is_readable=False)
-        away = {
-            appid: notes
-            for appid, notes in remembered.items()
-            if appid not in games and appid not in leftovers
-        }
-        return Survey(_with_shared_folders(games), leftovers, away, remembered)
-
-    def _libraries(self, remembered: dict) -> list:
-        """Steam's libraries, and those of the settings.
-
-        Steam's own list can be half written at this moment.
-        """
-        try:
-            libraries = find_libraries(self.steam_root)
-        except EngineError as error:
-            self.log.warning("the list of libraries can't be read: %r", error)
-            libraries = []
-        places = {os.path.realpath(library): library for library in libraries}
-        for notes in remembered.values():
-            library = Path(notes["library"])
-            if os.path.isdir(library / "steamapps"):
-                places.setdefault(os.path.realpath(library), library)
-        return list(places.values())
-
-    @staticmethod
-    def _look_at(library: Path) -> tuple:
-        """(what Steam has in a library, the app ids that have a store there).
-
-        Steam can be writing an app manifest, or replacing it by a new one. So
-        what is odd is looked at more than once, and a game only counts as
-        uninstalled if no look found its app manifest.
-        """
-        games = {}
-        listed = unreadable = frozenset()
-        for look in range(LOOKS):
-            if look:
-                time.sleep(LOOK_DELAY)
-            # The stores come first: one that is made in between belongs to a
-            # game that is listed.
-            stored = stored_appids(library)
-            scan = scan_library(library)
-            listed |= scan.listed
-            unreadable |= scan.unreadable
-            games.update((game.appid, game) for game in scan.games)
-            if not scan.unreadable and scan.listed.issuperset(stored):
-                break
-        return LibraryScan(
-            list(games.values()), listed, unreadable - games.keys()
-        ), stored
+        return survey(self.steam_root, self.settings.games(), self.log)
 
     def _remember_what_is_there(self, survey: Survey) -> None:
         """Bring the settings in line with the drives."""
@@ -998,10 +503,10 @@ class Service:
             if appid == busy_with or found.state is State.UNAVAILABLE:
                 continue
             if found.has_archive:
-                notes = found.remembered or _notes(found.game, None)
+                notes = found.remembered or notes_of(found.game, None)
                 new = {**notes, "library": str(found.game.library)}
                 self.settings.replace_game(appid, old, new)
-            elif old and _same_place(old["library"], found.game.library):
+            elif old and same_place(old["library"], found.game.library):
                 self.settings.replace_game(appid, old, None)
 
     # The worker
@@ -1041,7 +546,9 @@ class Service:
 
     def _clean_trash(self) -> None:
         try:
-            for library in self._libraries(self.settings.games()):
+            for library in libraries_of(
+                self.steam_root, self.settings.games(), self.log
+            ):
                 if self.stopping:
                     return
                 try:
@@ -1108,7 +615,7 @@ class Service:
         step = "compress" if job.compresses else "restore"
         if job.compresses:
             self._run(job, step, functools.partial(call, game, self.bin_dir))
-            return messages.compressed(job.name, _saved_bytes(Store(store_dir(game))))
+            return messages.compressed(job.name, saved_bytes(Store(store_dir(game))))
         self._run(
             job,
             step,
@@ -1154,7 +661,7 @@ class Service:
         found = self._allowed("compress", job.appid)
         if found.game.depots != game.depots or found.game.library != game.library:
             raise Refused(messages.changed_during_check(job.name))
-        self.settings.set_game(job.appid, _notes(game, _as_list(game.depots)))
+        self.settings.set_game(job.appid, notes_of(game, as_list(game.depots)))
         result = self._run(
             job,
             "compress",
@@ -1292,23 +799,13 @@ class Service:
             return
         job.next_look = time.monotonic() + STEAM_LOOK
         try:
-            now = self._read_game_patiently(game)
+            now = read_game_patiently(game)
         except EngineError:
             return  # it is being written; a missing drive is found by the engine
         if now is None:
             job.halted = messages.uninstalled_meanwhile(job.name)
         elif refused_by_steam(now, job.compresses) or now.depots != game.depots:
             job.halted = messages.steam_began(job.name)
-
-    @staticmethod
-    def _read_game_patiently(game: Game) -> Optional[Game]:
-        for look in range(LOOKS):
-            if look:
-                time.sleep(LOOK_DELAY)
-            now = read_game(game.library, game.appid)
-            if now is not None:
-                return now
-        return None
 
     # How a job ended
 
@@ -1336,7 +833,7 @@ class Service:
             problem = {"kind": _problem_kind(error), "message": message}
             if message == messages.UNEXPECTED:
                 problem = None  # what the list says without one is of more use
-            notes = old or _notes(job.game, None)
+            notes = old or notes_of(job.game, None)
             self.settings.replace_game(job.appid, old, {**notes, "problem": problem})
 
 
@@ -1354,112 +851,3 @@ def _checked_appid(appid) -> int:
     if type(appid) is not int or appid < 1:
         raise Refused(messages.BAD_GAME)
     return appid
-
-
-def _free_space(library: Path) -> Optional[int]:
-    try:
-        return shutil.disk_usage(library).free
-    except OSError:
-        return None
-
-
-def _saved_bytes(store: Store) -> int:
-    original = sum(file["size"] for file in store.read_manifest()["files"])
-    verified = store.verified().values()
-    return original - sum(event["compressed_size"] for event in verified)
-
-
-def _state_name(found: Found) -> str:
-    if found.state is None:
-        return "damaged"
-    if found.state in UNFINISHED:
-        return "damaged" if found.has_problem("damaged") else "interrupted"
-    return {
-        State.NONE: "normal",
-        State.PACKED: "compressed",
-        State.UNAVAILABLE: "unavailable",
-    }[found.state]
-
-
-def _reason(found: Found, refusals: dict) -> Optional[str]:
-    """The one thing to tell about a game in the list."""
-    if found.is_leftover:
-        return messages.leftover(found.name)
-    if found.state is State.NONE:
-        return refusals["compress"]
-    if found.updated:
-        return messages.updated(found.name)
-    if found.state in UNFINISHED and found.is_readable:
-        if found.problem:
-            return found.problem["message"]
-        return messages.interrupted(found.name, found.state)
-    if found.has_problem("conflict", "damaged"):
-        return found.problem["message"]
-    return refusals["decompress"]
-
-
-def _away_entry(appid: int, notes: dict) -> dict:
-    return {
-        "appid": appid,
-        "name": notes["name"],
-        "size": 0,
-        "state": "unavailable",
-        "unfinished": None,
-        "saved_bytes": 0,
-        "method": None,
-        "can_compress": False,
-        "can_restore": False,
-        "can_resume": False,
-        "can_undo": False,
-        "can_delete": False,
-        "updated": False,
-        "problem": None,
-        "reason": messages.unavailable(notes["name"]),
-        "restore_needs": None,
-        "free": None,
-    }
-
-
-def _notes_about(
-    game: Game, state: Optional[State], remembered: dict
-) -> Optional[dict]:
-    """What the settings know of this very archive.
-
-    A card can be mounted in another place than before. But if the old place has
-    an archive too, the notes are about that one.
-    """
-    notes = remembered.get(game.appid)
-    if notes is None or state is State.NONE:
-        return None
-    if _same_place(notes["library"], game.library):
-        return notes
-    elsewhere = Path(notes["library"], "steamapps", ".shrinkray", str(game.appid))
-    return None if elsewhere.is_dir() else notes
-
-
-def _stored_game(library: Path, appid: int, remembered: dict) -> Game:
-    """A game that Steam can't tell about, from what ShrinkRay knows of it."""
-    common = library / "steamapps" / "common"
-    name = remembered.get(appid, {}).get("name", f"game {appid}")
-    # Without a name, this is no folder that the engine would touch.
-    folder = common
-    with suppress(BadStore, UnsafePath, OSError):
-        manifest = Store(
-            library / "steamapps" / ".shrinkray" / str(appid)
-        ).read_manifest()
-        name, folder = manifest["name"], common / manifest["install_dir"]
-    return Game(appid, name, library, folder, 0, 0)
-
-
-def _with_shared_folders(games: dict) -> dict:
-    """Note for each game which other one is installed in the same folder."""
-    folders = {}
-    for found in games.values():
-        # Steam and some drives take two spellings for the same folder.
-        folder = os.path.realpath(found.game.install_dir).casefold()
-        folders.setdefault(folder, []).append(found)
-    for sharing in folders.values():
-        for number, found in enumerate(sharing if len(sharing) > 1 else ()):
-            other = sharing[number - 1].name
-            games[found.game.appid] = replace(found, shares_with=other)
-    return games

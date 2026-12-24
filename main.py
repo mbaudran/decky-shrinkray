@@ -1,6 +1,6 @@
 """The Decky plugin: hands the interface's calls to the service.
 
-Everything is in py_modules/shrinkray_service.py. This only knows Decky.
+The calls are in py_modules/shrinkray_service.py. This only knows Decky.
 
     list_games()
     get_estimates(appid), cancel_estimates()

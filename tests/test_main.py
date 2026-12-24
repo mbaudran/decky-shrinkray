@@ -10,6 +10,7 @@ import types
 from pathlib import Path
 
 import pytest
+import shrinkray_library as library_module
 import shrinkray_messages as messages
 import shrinkray_service as service_module
 from fake_steam import FakeSteam, listed
@@ -134,14 +135,14 @@ def test_every_call_gives_an_answer(main, decky, steam):
 
 def test_the_loop_stays_free_while_a_drive_is_slow(main, decky, steam, monkeypatch):
     reading, go_on = threading.Event(), threading.Event()
-    real = service_module.scan_library
+    real = library_module.scan_library
 
     def slow(library):
         reading.set()
         assert go_on.wait(PATIENCE)
         return real(library)
 
-    monkeypatch.setattr(service_module, "scan_library", slow)
+    monkeypatch.setattr(library_module, "scan_library", slow)
 
     async def scenario(plugin):
         asked = [asyncio.create_task(plugin.list_games())]
@@ -242,6 +243,6 @@ def test_what_decky_reads_about_the_plugin():
 
 
 def test_the_service_does_not_know_decky():
-    for name in ("shrinkray_service", "shrinkray_messages"):
-        text = (ROOT / "py_modules" / f"{name}.py").read_text()
+    for path in (ROOT / "py_modules").glob("shrinkray_*.py"):
+        text = path.read_text()
         assert "import decky" not in text
