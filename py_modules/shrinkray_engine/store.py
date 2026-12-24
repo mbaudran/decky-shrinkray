@@ -120,14 +120,20 @@ class Store:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise Busy("another job is working on this game") from error
-            try:
+            with self.library_missing_first():
                 yield
-            except (EngineError, OSError) as error:
-                if not self.has_library():
-                    raise LibraryMissing("the Steam library is gone") from error
-                raise
         finally:
             os.close(fd)
+
+    @contextmanager
+    def library_missing_first(self) -> Iterator[None]:
+        """Raise LibraryMissing for any error if the library is gone."""
+        try:
+            yield
+        except (EngineError, OSError) as error:
+            if not self.has_library():
+                raise LibraryMissing("the Steam library is gone") from error
+            raise
 
     def has_library(self) -> bool:
         return os.path.isdir(self.path.parent.parent)

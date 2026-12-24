@@ -35,6 +35,9 @@ from shrinkray_engine.recover import State, clean_trash
 from shrinkray_engine.store import Store, store_dir
 
 SIZE = 2 * MB
+REAL_SCALE = {
+    name: getattr(estimate_module, name) for name in ("SAMPLE_BLOCK", "WRITE_TEST")
+}
 
 
 @pytest.fixture(autouse=True)
@@ -149,6 +152,36 @@ def test_the_small_sample_is_like_the_large_one():
     assert sum(not any(block) for block in chosen) == 2
     assert estimate_module._most_alike(blocks, 100 * MB) == blocks
     assert len(estimate_module._most_alike(blocks, 1)) == 1
+
+
+def test_real_scale(fake_game, entries, monkeypatch):
+    """The default samples, and the options the tools really get."""
+    for name, value in REAL_SCALE.items():
+        monkeypatch.setattr(estimate_module, name, value)
+    commands = []
+    real = methods._command
+
+    def noting(*args):
+        commands.append(real(*args))
+        return commands[-1]
+
+    monkeypatch.setattr(methods, "_command", noting)
+    game = fake_game({"a.pak": (noise(1, 5 * MB) + b"\0" * 5 * MB, OLD)})
+    estimates = estimate(game, entries(game), None, quiet, never)
+    assert [each.method for each in estimates] == list(METHODS)
+    assert all(abs(share - 0.5) < 0.05 for share in shares(estimates, game.size))
+    assert any({"-19", "-B4194304", "--zstd=ovlog=1"} <= set(c) for c in commands)
+    assert any({"-6", "--block-size=4194304"} <= set(c) for c in commands)
+
+
+def test_the_order_of_the_methods_does_not_matter(mixed, entries, monkeypatch):
+    listed = entries(mixed)
+    usual = {each.method: each.saved_bytes for each in ask(mixed, listed)}
+    backwards = dict(reversed(METHODS.items()))
+    monkeypatch.setattr(estimate_module, "METHODS", backwards)
+    estimates = ask(mixed, listed)
+    assert [each.method for each in estimates] == list(backwards)
+    assert {each.method: each.saved_bytes for each in estimates} == usual
 
 
 def test_the_same_files_give_the_same_sample(mixed, entries):
@@ -537,7 +570,18 @@ def test_library_or_folder_that_is_gone(mixed, entries):
         ask(mixed, listed)
 
 
-def test_card_that_is_taken_out(mixed, entries):
+@pytest.mark.parametrize("room_for_lock", [True, False])
+def test_card_that_is_taken_out(mixed, entries, monkeypatch, room_for_lock):
+    real = os.open
+
+    def full(path, *args, **kwargs):
+        if str(path).endswith(".lock"):
+            raise OSError(errno.ENOSPC, "full", str(path))
+        return real(path, *args, **kwargs)
+
+    if not room_for_lock:
+        monkeypatch.setattr(os, "open", full)
+
     def progress(done, total):
         if mixed.library.exists():
             mixed.library.rename(mixed.library.with_name("taken out"))

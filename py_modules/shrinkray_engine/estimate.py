@@ -76,6 +76,11 @@ class SlowTool:
     repetitions much further back than it can in a block of the sample. That
     takes more processor time per byte. slower is how many times as much, as
     measured with whole chunks of mixed data.
+
+    For the same reason, a real chunk also gets smaller than the sample tells.
+    That is not corrected, so the savings come out too low: by about 2 to 3
+    points of a hundred on real files, and about 8 on a set with many duplicate
+    files.
     """
 
     block: int
@@ -151,6 +156,7 @@ def _lock_if_there_is_room(store: Store) -> Iterator[None]:
         except OSError as error:
             if error.errno not in (errno.ENOSPC, errno.EDQUOT):
                 raise
+            held.enter_context(store.library_missing_first())
         yield
 
 
@@ -240,20 +246,10 @@ class _Estimator:
             for piece in file["pieces"]:
                 chunks[piece["chunk"]] = chunks.get(piece["chunk"], 0) + piece["length"]
         all_bytes = sum(chunks.values())
+        tried = self._try_all(sample, slow_sample)
         estimates = []
         for method in METHODS.values():
-            if method.id in SLOW_TOOLS:
-                packed, *speeds = self._try_slow(method, slow_sample)
-                ratio = balanced * packed / balanced_slow_sample
-            else:
-                packed, *speeds = self._try(method, sample)
-                ratio = packed / size
-            if method.id == "balanced":
-                # The small sample only tells how much better than this one a
-                # slow method is. The large sample knows the game.
-                balanced = ratio
-                with _memory_file() as out:
-                    balanced_slow_sample = self._compress(method, slow_sample, out)
+            ratio, *speeds = tried[method.id]
             compress, restore = _job_seconds(
                 chunks.values(), len(files), ratio, drive, *speeds
             )
@@ -373,6 +369,25 @@ class _Estimator:
 
     # The tools
 
+    def _try_all(self, sample: list, slow_sample: list) -> dict:
+        """Map each method to its ratio, and its _Speed each way."""
+        size = sum(map(len, sample))
+        tried = {}
+        for method in METHODS.values():
+            if method.id not in SLOW_TOOLS:
+                packed, *speeds = self._try(method, sample)
+                tried[method.id] = (packed / size, *speeds)
+        # The small sample only tells how much better than Balanced a slow
+        # method is. The large sample knows the game.
+        ratio = tried["balanced"][0]
+        with _memory_file() as out:
+            balanced = self._compress(METHODS["balanced"], slow_sample, out)
+        for method in METHODS.values():
+            if method.id in SLOW_TOOLS:
+                packed, *speeds = self._try_slow(method, slow_sample)
+                tried[method.id] = (ratio * packed / balanced, *speeds)
+        return tried
+
     def _try(self, method: Method, sample: list) -> tuple:
         """The compressed size, and the _Speed of compressing and decompressing."""
         self.stop.now()
@@ -468,7 +483,13 @@ def _job_seconds(
     compress: _Speed,
     decompress: _Speed,
 ) -> tuple:
-    """The seconds to compress, and to restore, chunks of these sizes."""
+    """The seconds to compress, and to restore, chunks of these sizes.
+
+    Decompressing is taken to go as fast as with the sample. For xz that is not
+    quite so: it gives each thread one block, and those of a real chunk are
+    larger and fewer than the threads can share evenly. So the time to restore
+    with Maximum is rougher than the others.
+    """
     packing = restoring = 0.0
     for size in chunks:
         packed = size * ratio
