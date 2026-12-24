@@ -216,13 +216,14 @@ Decisions:
 | `get_estimates(appid)`, `cancel_estimates()` | The estimates, `worth_it`, the free space now, what a restore will need, and how many depots had no list |
 | `compress(appid, method)`, `decompress(appid)`, `resume(appid)`, `undo(appid)` | Put a job in the queue |
 | `cancel(appid)` | Takes a job out of the queue, or stops it and turns it back |
-| `delete_archive(appid)` | For a leftover, a `Conflict`, a `Damaged` or an updated game. The interface confirms first |
+| `delete_archive(appid, library)` | For a leftover, a `Conflict`, a `Damaged` or an updated game. `library` says which copy, as one app id can have several. The interface confirms first |
+| `forget_game(appid)` | Removes the settings' memory of a game that isn't found, never anything on a drive. The interface confirms first |
 | `set_running_games(appids)` | Which games run now |
 | `get_update_mode(appid)`, `save_update_mode(appid, mode)`, `clear_update_mode(appid)` | The user's own update setting, kept until the game is restored |
 
 Events: `job_progress {appid, name, kind, step, done, total, seconds_left, state, paused_by}`, at most 4 per second; `job_finished {appid, name, kind, ok, message}`; `library_changed {}`.
 
-Game states: `normal`, `queued`, `working`, `paused`, `compressed`, `interrupted`, `leftover`, `damaged`, `unavailable`.
+Game states: `normal`, `queued`, `working`, `paused`, `compressed`, `interrupted`, `leftover`, `damaged`, `blocked` (the archive is fine, but can't be used now), `unavailable`.
 
 Decisions:
 - **One worker thread, one job at a time.** A job is: check that it is allowed, `check_files`, `pack`; or `unpack`. `expected_ratio` comes from the last estimate for that game and method, with some room to spare.
@@ -242,13 +243,25 @@ Decisions:
 
 ### Task 9: Interface and Steam integration
 
-**Files:** Create `src/*` as listed above.
+**Files:** Create `src/index.tsx`, `src/api.ts` (typed calls and events, matching Task 8 exactly), `src/state.ts` (what the interface knows, outside any component), `src/steam.ts` (everything that touches the Steam client), `src/Panel.tsx`, `src/MethodModal.tsx`, `src/dialogs.tsx`, `src/menuPatch.tsx`, `src/format.ts`, their tests in `src/tests/`, `rollup.config.js`, `tsconfig.json`, `pnpm-lock.yaml`. Extend `package.json`.
 
-- [ ] **Step 1:** `api.ts` with typed `callable` wrappers matching Task 8 exactly.
-- [ ] **Step 2:** `MethodModal.tsx` as sketched in the spec, with a loading state, the "not worth it" warning and refusal reasons. `Panel.tsx` with the current job, paused jobs (Resume, Undo), compressed games, installed games by size, leftovers (Delete, with confirmation), total saved, and the warning about removing the plugin while games are compressed.
-- [ ] **Step 3:** `steam.ts`: before compressing, save the user's update mode and set "only on launch"; put it back after restoring. If a compressed game enters the download queue, remove it and notify. On `LaunchApp` for a compressed or busy game, cancel and show the Decompress dialog. Report running games to the backend.
-- [ ] **Step 4:** `menuPatch.tsx`: add "Compress…" or "Decompress…" before "Properties…", following the approach in SteamGridDB's plugin but written fresh, because its licence differs from ours. If the menu can't be found, log it and leave the panel working. Remove every patch and listener in `onDismount`.
-- [ ] **Step 5:** `pnpm exec tsc --noEmit` and `pnpm run build` pass. Commit.
+Decisions:
+- **State lives outside the components.** Steam destroys and recreates the panel when a dropdown or dialog opens. `state.ts` holds the list, the job and the queue, reloads on `library_changed`, and components subscribe to it.
+- **Panel,** from top to bottom: the current job (step, progress, time left, why it is paused, Cancel) and the queue; games that need a decision (`interrupted`, `damaged`, `blocked`, `updated`, leftovers) with their `reason` and only the buttons whose `can_*` is true; compressed games with the space saved; installed games by size; the total saved. A long list is shown in parts. While any game is compressed, a note says: restore your games before you remove ShrinkRay.
+- **Method screen** as sketched in the spec: opens at once with a loading state, Balanced is chosen, shows what a restore will need, `worth_it` and `missing_lists`. Closing it calls `cancel_estimates`.
+- **The updated choice** (`choice: "updated"`) is a dialog with both ways and Cancel. Deleting and forgetting always ask first, and say what is lost.
+- **Launches.** The listener decides at once, from memory, and cancels before anything else, because asking the backend is slower than the launch. The app ids whose files are not all there are also kept in `localStorage`, for the seconds before the first list arrives. Stopped: `compressed`, `interrupted`, `damaged`, `blocked`, `working`, `paused`, and `queued` unless the game is still whole. Then a dialog offers what is possible. Nothing starts by itself afterwards.
+- **Running games** are sent as a whole list, at the start and at every change. If Steam can't tell, that is logged and an empty list is sent, so that jobs don't wait for ever.
+- **Update setting.** Before compressing: read it, `save_update_mode`, then set "only on launch" (1) and read it back. If it can't be read or saved, it isn't changed and the user is told. After a job that leaves the game `normal`: `get_update_mode`, set it, read it back, `clear_update_mode`. This is also done at the start for a game that became `normal` while the interface was away.
+- **Downloads.** `RegisterForDownloadItems` really sends `[{remote_client_id, item_data: []}]`. Both that and the documented shape are read. If a game whose files are not all there is in the queue, it is removed once with a notification. If it comes back, it is left alone, so the plugin never fights with Steam or the user.
+- **Menu entry** before "Properties…", following the approach in SteamGridDB's plugin but written fresh, because its licence differs from ours. If the menu can't be found, that is logged and the panel does everything.
+- **Failure.** Every Steam call can be missing or throw. Each is wrapped, logged and never breaks the panel. Every patch and listener is removed in `onDismount`.
+- **Names and reasons** are shown as text, never as HTML.
+
+- [ ] **Step 1: Failing tests** for `state.ts`, `steam.ts` and `format.ts` with stand-ins for `SteamClient` and `@decky/api`: which states stop a launch, and that the cancel comes before any await; both download shapes; removal only once; the update setting in every order, with each call failing; running games; listeners all removed; a Steam call that is missing.
+- [ ] **Step 2:** Implement those three and `api.ts`.
+- [ ] **Step 3:** Panel, method screen, dialogs and menu entry. A development page, not in the package, shows them in a browser with made-up games in every state.
+- [ ] **Step 4:** `tsc --noEmit`, the tests and the build pass. Check every state on the development page. Commit.
 
 ### Task 10: Package and test on the Deck
 
