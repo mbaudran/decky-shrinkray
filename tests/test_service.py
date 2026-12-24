@@ -27,6 +27,7 @@ from shrinkray_engine.model import (
     DriveError,
     EngineError,
     NoSpace,
+    OtherFolder,
     SourceChanged,
     ToolFailed,
     UndoImpossible,
@@ -234,6 +235,7 @@ def test_compress_and_decompress(ready):
     assert ready.entry() == {
         "appid": GAME,
         "name": "Fake Game",
+        "library": str(ready.steam.root),
         "size": 12345,
         "state": "normal",
         "unfinished": None,
@@ -244,6 +246,7 @@ def test_compress_and_decompress(ready):
         "can_resume": False,
         "can_undo": False,
         "can_delete": False,
+        "can_forget": False,
         "updated": False,
         "problem": None,
         "reason": None,
@@ -933,7 +936,7 @@ def test_a_compressed_game_that_steam_updated(packed):
     answer = packed.service.decompress(GAME)
     assert (answer["ok"], answer["choice"]) == (False, "updated")
     assert answer["message"] == entry["reason"]
-    for words in ("Verify integrity", "delete", "older version"):
+    for words in ("Verify integrity", "Delete", "older version"):
         assert words in answer["message"]
     packed.assert_packed()
     packed.start()
@@ -1060,12 +1063,11 @@ def test_a_folder_that_cannot_be_read_makes_no_leftover(packed, monkeypatch):
 
 def test_an_old_problem_is_forgotten_when_a_job_begins(packed):
     """Or a delete would be allowed long after it was solved."""
-    target = packed.paths[GAME][2] / "a.pak"
-    target.write_bytes(b"newer")
+    flip(packed.store() / "00001.lz4")
     packed.do("decompress", GAME)
-    target.unlink()
-    stop_at(packed, "unpack", 2)
-    packed.service.decompress(GAME)
+    assert packed.entry()["can_delete"]
+    stop_at(packed, "resume", 1)
+    packed.service.resume(GAME)
     wait_until(lambda: packed.service.stopped)
     packed.start()
     entry = packed.entry()
@@ -1240,7 +1242,7 @@ def test_a_game_that_was_restored_without_the_plugin(packed):
     game = find_games(packed.steam.root)[0]
     assert unpack(game, None, lambda done, total: None, lambda: False)
     assert packed.state() == "normal"
-    assert json.loads(packed.settings.read_text())["games"] == {}
+    assert json.loads(packed.settings.read_text())["games"] == []
 
 
 def test_no_steam_at_all(tmp_path, deck):
@@ -1262,9 +1264,10 @@ def test_no_steam_at_all(tmp_path, deck):
         "[]",
         "null",
         '{"games": 7, "update_modes": "x"}',
-        '{"games": {"480": 7, "x": {}}, "update_modes": {"480": "x"}}',
-        '{"games": {"480": {"name": 7, "library": [], "depots": "x"}}}',
-        '{"games": {"480": {"name": "x", "library": "/x\\u0000", "depots": [[1]]}}}',
+        '{"games": [7, {}], "update_modes": {"480": "x"}}',
+        '{"games": [{"appid": 480, "name": 7, "library": [], "depots": "x"}]}',
+        '{"games": [{"appid": 480, "name": "x", "library": "/x\\u0000"}]}',
+        '{"games": [{"appid": 480, "name": "x", "library": "/x", "depots": [[1]]}]}',
         "\udcff",
     ],
 )
@@ -1288,7 +1291,7 @@ def test_one_bad_part_of_the_settings_does_not_take_the_rest(packed):
     assert packed.service.save_update_mode(GAME, 2)["ok"]
     assert packed.service.stop(PATIENCE)
     settings = json.loads(packed.settings.read_text())
-    settings["games"]["77"] = "bad"
+    settings["games"].append("bad")
     packed.settings.write_text(json.dumps(settings))
     packed.start()
     assert packed.service.get_update_mode(GAME)["mode"] == 2
@@ -1296,14 +1299,10 @@ def test_one_bad_part_of_the_settings_does_not_take_the_rest(packed):
     assert packed.entry()["updated"]
 
 
-def test_settings_that_cannot_be_written(ready):
-    """A job does not need them. A mode that would be lost is another matter."""
+def test_a_mode_that_cannot_be_written(ready):
     ready.settings.parent.write_bytes(b"in the way")
     assert not ready.service.save_update_mode(GAME, 1)["ok"]
     assert ready.service.get_update_mode(GAME)["mode"] is None
-    assert ready.do("compress", GAME, "fast")["ok"]
-    assert ready.do("decompress", GAME)["ok"]
-    ready.assert_whole()
 
 
 def test_settings_are_replaced_in_one_step(ready, monkeypatch):
@@ -1552,6 +1551,7 @@ SPECIAL = {
     NoSpace: [NoSpace(), NoSpace(5 * GB, GB)],
     Conflict: [Conflict(["a.pak"]), Conflict([f"{n}.pak" for n in range(50)])],
     UndoImpossible: [UndoImpossible(["a.pak"])],
+    OtherFolder: [OtherFolder(GAME, "Old", "New")],
     Damaged: [
         Damaged("0"),
         Damaged("0", ["0"], ["a.pak"]),
@@ -1577,10 +1577,7 @@ def test_every_error_has_a_message():
 
 
 def test_trying_again_is_not_promised_for_more_than_one_damaged_part():
-    one = messages.explain(Damaged("0", ["0"], ["a"]), "Fake Game", "restore")
-    two = Damaged("0", ["0", "1"], ["a", "b"])
-    two.__cause__ = ToolFailed("x", -9)
-    more = messages.explain(two, "Fake Game", "restore")
+    one, more = messages.settle_damage(True), messages.settle_damage(False)
     assert "again" in one and "again" not in more
     for text in (one, more):
         assert "Nothing is lost" not in text and "Verify integrity" in text

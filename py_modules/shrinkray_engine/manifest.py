@@ -8,7 +8,7 @@ import re
 from typing import NamedTuple
 
 from .methods import METHODS
-from .model import BadStore, UnsafePath
+from .model import BadStore, NewerStore, UnsafePath
 from .paths import check_relative, is_plain_name
 
 VERSION = 1
@@ -48,8 +48,10 @@ def file_places(chunks: dict) -> dict:
 def check_manifest(manifest: dict) -> None:
     """Raise unless every field is sound and every byte of every file has a place."""
     try:
-        if manifest["version"] != VERSION:
-            raise BadStore(f"unknown manifest version {manifest['version']!r}")
+        version = manifest["version"]
+        if version != VERSION:
+            kind = NewerStore if is_count(version) and version > VERSION else BadStore
+            raise kind(f"unknown manifest version {version!r}")
         if not is_plain_name(manifest["install_dir"]):
             raise UnsafePath(f"bad install folder {manifest['install_dir']!r}")
         sound = (

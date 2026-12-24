@@ -29,6 +29,7 @@ from .model import (
     EngineError,
     Game,
     LibraryMissing,
+    NewerStore,
     NoSpace,
     SourceChanged,
     ToolMissing,
@@ -240,6 +241,11 @@ def explain(error: EngineError, folder: str) -> str:
             "All others are. Start this again, as it may have been a passing "
             "fault. If it says the same, let Steam download the missing files. "
             f"{VERIFY} Then start this once more."
+        )
+    if isinstance(error, NewerStore):
+        return (
+            "This game was compressed by a newer ShrinkRay than this script is from. "
+            "Update ShrinkRay, and restore the game from there. Nothing is lost."
         )
     if isinstance(error, BadStore):
         return (

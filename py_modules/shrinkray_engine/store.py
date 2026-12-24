@@ -45,6 +45,7 @@ from .model import (
     Game,
     LibraryMissing,
     NoSpace,
+    OtherFolder,
     ToolFailed,
 )
 from .paths import clean_parts, fsync_folder, install_folder, resolve_inside
@@ -151,9 +152,7 @@ class Store:
         """
         folder = install_folder(game, folder_may_be_missing)
         self.clean()
-        manifest = self.read_manifest()
-        if (manifest["appid"], manifest["install_dir"]) != (game.appid, folder.name):
-            raise BadStore("the store belongs to another game")
+        manifest = self.read_manifest_of(game)
         clean_parts(folder, manifest)
         with suppress(FileNotFoundError):
             with open(self.path / JOURNAL, "rb+") as journal:
@@ -191,6 +190,16 @@ class Store:
         except ValueError as error:
             raise BadStore(f"the manifest is damaged: {error}") from error
         check_manifest(manifest)
+        return manifest
+
+    def read_manifest_of(self, game: Game) -> dict:
+        """The manifest, if it is about this game in the folder it has now."""
+        manifest = self.read_manifest()
+        if manifest["appid"] != game.appid:
+            raise BadStore("the store belongs to another game")
+        now = Path(game.install_dir).name
+        if manifest["install_dir"] != now:
+            raise OtherFolder(game.appid, manifest["install_dir"], now)
         return manifest
 
     def _fsync_folders(self) -> None:

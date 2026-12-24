@@ -65,6 +65,7 @@ from shrinkray_engine.model import (
     DriveError,
     EngineError,
     LibraryMissing,
+    NewerStore,
     NoSpace,
     SourceChanged,
     UnsafePath,
@@ -491,6 +492,11 @@ def test_other_errors_say_what_to_do(error, words):
     assert words in text
     assert "start this again" in text.lower()
     assert ("Verify integrity" in text) == isinstance(error, SourceChanged)
+
+
+def test_an_archive_of_a_newer_version_is_not_called_damaged():
+    text = restore_cli.explain(NewerStore("x"), "/the/game")
+    assert "Update ShrinkRay" in text and "damaged" not in text
 
 
 # Stopping, and a terminal

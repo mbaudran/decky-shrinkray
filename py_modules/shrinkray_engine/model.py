@@ -184,6 +184,25 @@ class BadStore(EngineError):
     """The manifest or journal is missing, damaged, or belongs to another game."""
 
 
+class NewerStore(BadStore):
+    """A newer ShrinkRay made it. It is fine, but this one can't read it."""
+
+
+class OtherFolder(BadStore):
+    """The game's install folder has another name than when it was compressed.
+
+    before and now are the two names, and appid is the game's. The archive is
+    fine: in a folder of the old name, it can be restored. The restore kit does
+    that.
+    """
+
+    def __init__(self, appid: int, before: str, now: str):
+        super().__init__(f"the game was compressed in {before!r}, and is in {now!r}")
+        self.appid = appid
+        self.before = before
+        self.now = now
+
+
 class UnsafePath(EngineError):
     """A path is not plainly inside the game's own folder.
 

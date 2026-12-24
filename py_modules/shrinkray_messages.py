@@ -1,7 +1,9 @@
 """What the user reads, in plain and short English.
 
 Each text says what happened, whether anything was lost, and what to do. The
-buttons are called Compress, Decompress, Continue (resume), Undo and Delete.
+buttons are called Compress, Decompress, Continue (resume), Undo, Delete and
+Forget. A text only names one that works at that moment. So what explain() says
+names none, and the advice after it depends on the state of the game.
 
 A task is what was being done: "compress", "restore", "estimate" or "delete".
 Continuing a compression, or turning back a restore, is "compress" too.
@@ -21,7 +23,9 @@ from shrinkray_engine.model import (
     EngineError,
     InstallFolderMissing,
     LibraryMissing,
+    NewerStore,
     NoSpace,
+    OtherFolder,
     SourceChanged,
     ToolFailed,
     ToolMissing,
@@ -31,6 +35,7 @@ from shrinkray_engine.model import (
 )
 from shrinkray_engine.recover import State
 from shrinkray_engine.restore_cli import VERIFY, size
+from shrinkray_engine.store import RESTORE_KIT
 
 FILES_SHOWN = 5
 
@@ -46,6 +51,19 @@ MODE_NOT_SAVED = (
     "Your update setting for this game could not be saved, so ShrinkRay should not "
     "change it. Make some room on the Deck's own drive, then try again."
 )
+NOTES_NOT_SAVED = (
+    "ShrinkRay could not save its own notes, and without them it would not notice "
+    "when Steam updates this game. Nothing was compressed. Make some room on the "
+    "Deck's own drive, then try again."
+)
+NOT_FORGOTTEN = (
+    "This could not be saved. Make some room on the Deck's own drive, then try again."
+)
+NOTHING_TO_FORGET = (
+    "ShrinkRay only forgets a game whose compressed files can't be found. Nothing "
+    "was changed."
+)
+DELETING = "ShrinkRay is deleting compressed files of this game. Wait until it is done."
 STOPPING = "ShrinkRay is being stopped. Nothing new was started."
 NOT_WORKING = "ShrinkRay is not working on this game, so there is nothing to cancel."
 ALREADY_CANCELLED = "This is already being cancelled. ShrinkRay is turning back."
@@ -107,11 +125,11 @@ def no_archive(name: str) -> str:
     return f"There are no compressed files of {name}."
 
 
-def keep_archive(name: str) -> str:
+def keep_archive(name: str, state: State) -> str:
     return (
         f"The compressed files of {name} are fine, and they are the only copy of "
-        "these game files. So they are not deleted. Decompress the game, or choose "
-        "Continue or Undo if it was interrupted."
+        "these game files. So they are not deleted. To get rid of them, choose "
+        f"{WAY_BACK[state]}."
     )
 
 
@@ -119,6 +137,26 @@ def unavailable(name: str) -> str:
     return (
         f"The drive with {name} is not there. Its compressed files are on that "
         "drive, so don't format it. Put it back to go on."
+    )
+
+
+def away(name: str) -> str:
+    return f"{unavailable(name)} If you don't have it any more, choose Forget."
+
+
+def unreadable(name: str) -> str:
+    return (
+        f"The drive with {name} is there, but it can't be read. The compressed files "
+        "of the game are on it, so don't format it. Take it out and put it back, or "
+        "restart the Deck."
+    )
+
+
+def not_found(name: str) -> str:
+    return (
+        f"The compressed files of {name} are not where they were. They may be on "
+        "another card, so don't format one before you have looked. If you know that "
+        "they are gone, choose Forget."
     )
 
 
@@ -135,27 +173,46 @@ def nothing_to_compress(name: str, missing_lists: int) -> str:
 # The state of a game
 
 
-def updated(name: str) -> str:
+# The button that gives the files back
+WAY_BACK = {
+    State.PACKED: "Decompress",
+    State.RESTORING: "Continue",
+    State.PACKING: "Undo",
+}
+
+
+def updated(name: str, state: State) -> str:
     return (
         f"Steam updated {name} while it was compressed, so its compressed files are "
-        "from an older version. You can choose. Decompress it anyway, and then let "
-        "Steam bring it up to date. Or delete the compressed files, and let Steam "
-        f"download what is missing. For both, this comes last: {VERIFY}"
+        f"from an older version. You can choose. {WAY_BACK[state]} gives them back, "
+        "and then Steam has to bring the game up to date. Delete removes them, and "
+        f"then Steam has to download what is missing. For both, this comes last: "
+        f"{VERIFY}"
     )
 
 
-def updated_unfinished(name: str) -> str:
+def updated_unfinished(name: str, state: State) -> str:
     return (
         f"Steam updated {name} in the meantime, so it can't be compressed any "
         "further. Its files that are compressed now are from an older version. "
-        "Restore them, or delete them."
+        f"Choose {WAY_BACK[state]} to get them back, or Delete to remove them."
     )
 
 
 def leftover(name: str) -> str:
     return (
         f"{name} was uninstalled in Steam, but its compressed files are still here. "
-        "Delete them to free the space."
+        "Choose Delete to free the space."
+    )
+
+
+def left_elsewhere(name: str) -> str:
+    return (
+        f"{name} is installed in another Steam library now, but these compressed "
+        "files are still here. If you moved the game while it was compressed, files "
+        "are missing there. To get them back, move the game here again in Steam, and "
+        "decompress it then. Or choose Delete to free the space, and let Steam "
+        f"download what is missing. {VERIFY}"
     )
 
 
@@ -166,8 +223,49 @@ def interrupted(name: str, unfinished: State) -> str:
 def damaged_notes(name: str) -> str:
     return (
         f"ShrinkRay's notes about {name} are damaged, so its compressed files can't "
-        "be used. Delete them, then let Steam download the missing files. "
-        f"{VERIFY}"
+        "be used. Choose Delete to remove them, then let Steam download the missing "
+        f"files. {VERIFY}"
+    )
+
+
+# What to do about it
+
+
+def go_on(state: State, can_go_on: bool) -> str:
+    """For unfinished work."""
+    if state is State.RESTORING:
+        return "When you are ready, choose Continue to decompress the rest."
+    if can_go_on:
+        return (
+            "When you are ready, choose Continue to compress the rest, or Undo to "
+            "get it back."
+        )
+    return "Choose Undo to get it back."
+
+
+def get_the_rest(state: State) -> str:
+    return f"Choose {WAY_BACK[state]} to get back every file that can be read."
+
+
+def settle_conflict(state: State) -> str:
+    return (
+        "To keep the files that are there now, choose Delete to remove the compressed "
+        "ones, and then let Steam check the game. To get the compressed ones back, "
+        "move the others out of the game's folder and choose "
+        f"{WAY_BACK[state]}. For both, this comes last: {VERIFY}"
+    )
+
+
+def settle_damage(try_again: bool) -> str:
+    if try_again:
+        return (
+            "It may be a passing fault, so try Continue again. If this comes back, "
+            f"let Steam download the missing files. {VERIFY} Then choose Continue to "
+            "finish."
+        )
+    return (
+        f"Let Steam download the missing files. {VERIFY} Then choose Continue to "
+        "finish, or Delete to remove the compressed files."
     )
 
 
@@ -193,14 +291,16 @@ def restored(name: str, kept: list, verify: bool) -> str:
     return f"{name} is decompressed and ready to play."
 
 
-def cancelled(name: str, state: State) -> str:
+def cancelled(name: str, state: State, kept: list) -> str:
     if state is State.PACKED:
         return f"Cancelled. {name} is still compressed."
+    if kept:
+        return f"Cancelled. {restored(name, kept, False)}"
     return f"Cancelled. {name} is as it was before."
 
 
-def too_late(name: str) -> str:
-    return f"It was too late to cancel. {name} is decompressed already."
+def too_late(ending: str) -> str:
+    return f"It was too late to cancel. {ending}"
 
 
 def deleted(name: str, is_installed: bool) -> str:
@@ -212,6 +312,10 @@ def deleted(name: str, is_installed: bool) -> str:
 
 def steam_began(name: str) -> str:
     return f"Steam began to change {name}, such as for an update, so ShrinkRay stopped."
+
+
+def steam_waits(name: str) -> str:
+    return f"An update of {name} is waiting in Steam, so ShrinkRay stopped."
 
 
 def changed_during_check(name: str) -> str:
@@ -228,15 +332,9 @@ def uninstalled_meanwhile(name: str) -> str:
 def outcome(name: str, state: State) -> str:
     """Where a job that did not finish has left the game."""
     if state is State.PACKING:
-        return (
-            f"Nothing is lost. A part of {name} is compressed. When you are ready, "
-            "choose Continue to compress the rest, or Undo to get it back."
-        )
+        return f"Nothing is lost. A part of {name} is compressed."
     if state is State.RESTORING:
-        return (
-            f"Nothing is lost. A part of {name} is still compressed. When you are "
-            "ready, choose Continue to decompress the rest."
-        )
+        return f"Nothing is lost. A part of {name} is still compressed."
     if state is State.PACKED:
         return f"Nothing is lost. {name} is still compressed."
     if state is State.NONE:
@@ -255,11 +353,9 @@ def explain(error: EngineError, name: str, task: str) -> str:
     return UNEXPECTED
 
 
-def tells_all(error: EngineError) -> bool:
-    """Whether the text of an error needs no outcome() after it."""
-    return isinstance(
-        error, (Damaged, BadStore, Conflict, UndoImpossible, LibraryMissing, Busy)
-    )
+def is_safe(error: EngineError) -> bool:
+    """Whether outcome() can be said after it: that nothing is lost, and where."""
+    return not isinstance(error, (Damaged, BadStore, Conflict, LibraryMissing, Busy))
 
 
 def _bad_input(error, name, task):
@@ -352,18 +448,14 @@ def _already_packed(error, name, task):
 def _conflict(error, name, task):
     return (
         f"Other files are where files of {name} belong: {some(error.paths)}. Nothing "
-        "was overwritten, and both copies are still there. To keep the files that "
-        "are there now, delete the compressed ones, and then let Steam check the "
-        "game. To get the compressed ones back, move the others out of the game's "
-        f"folder and decompress it again. For both, this comes last: {VERIFY}"
+        "was overwritten, and both copies are still there."
     )
 
 
 def _undo_impossible(error, name, task):
     return (
         f"{name} can't be compressed again, because some of its files were changed "
-        f"meanwhile: {some(error.paths)}. Nothing is lost. Choose Continue to "
-        "decompress the rest."
+        f"meanwhile: {some(error.paths)}."
     )
 
 
@@ -374,21 +466,8 @@ def _damaged(error, name, task):
     if error.files:
         text += f" These files could not be brought back: {some(error.files)}."
     if task == "restore":
-        text += " All the others were."
-        button = "Continue"
-    else:
-        text += " Nothing was deleted because of it."
-        button = "Undo"
-    if count == 1:
-        return (
-            f"{text} It may be a passing fault, so try {button} again. If this comes "
-            f"back, let Steam download the missing files. {VERIFY} Then choose "
-            f"{button} to finish."
-        )
-    return (
-        f"{text} Let Steam download the missing files. {VERIFY} Then choose {button} "
-        "to finish, or delete the compressed files."
-    )
+        return f"{text} All the others were."
+    return f"{text} Nothing was deleted because of it."
 
 
 def _busy(error, name, task):
@@ -400,6 +479,24 @@ def _busy(error, name, task):
 
 def _bad_store(error, name, task):
     return damaged_notes(name)
+
+
+def _newer_store(error, name, task):
+    return (
+        f"{name} was compressed by a newer version of ShrinkRay. Update ShrinkRay, "
+        "then try again. Nothing is lost."
+    )
+
+
+def _other_folder(error, name, task):
+    return (
+        f"Steam now keeps {name} in the folder {error.now}, but it was compressed in "
+        f"the folder {error.before}. So ShrinkRay can't put its files back by itself. "
+        "Nothing is lost. In Desktop Mode, open the game's Steam library, and there "
+        f"the hidden folder steamapps/.shrinkray/{error.appid}/{RESTORE_KIT}. Start "
+        f"restore.sh. It brings the files back in {error.before}. Then move them "
+        f"into {error.now}. {VERIFY}"
+    )
 
 
 def _unsafe_path(error, name, task):
@@ -428,6 +525,8 @@ ERRORS = {
     Damaged: _damaged,
     Busy: _busy,
     BadStore: _bad_store,
+    NewerStore: _newer_store,
+    OtherFolder: _other_folder,
     UnsafePath: _unsafe_path,
 }
 

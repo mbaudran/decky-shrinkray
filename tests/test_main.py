@@ -27,6 +27,7 @@ CALLS = {
     "undo": (999,),
     "cancel": (999,),
     "delete_archive": (999,),
+    "forget_game": (999,),
     "set_running_games": ([],),
     "get_update_mode": (GAME,),
     "save_update_mode": (GAME, 1),

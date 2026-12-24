@@ -7,7 +7,7 @@ The calls are in py_modules/shrinkray_service.py. This only knows Decky.
     compress(appid, method)
     decompress(appid, even_if_updated), resume(...), undo(...)
     cancel(appid)
-    delete_archive(appid)
+    delete_archive(appid, library), forget_game(appid)
     set_running_games(appids)
     get_update_mode(appid), save_update_mode(appid, mode), clear_update_mode(appid)
 
@@ -85,8 +85,11 @@ class Plugin:
     async def undo(self, appid=None, even_if_updated=False):
         return await self._on_thread("undo", appid, even_if_updated)
 
-    async def delete_archive(self, appid=None):
-        return await self._on_thread("delete_archive", appid)
+    async def delete_archive(self, appid=None, library=None):
+        return await self._on_thread("delete_archive", appid, library)
+
+    async def forget_game(self, appid=None):
+        return await self._on_thread("forget_game", appid)
 
     async def get_update_mode(self, appid=None):
         return await self._on_thread("get_update_mode", appid)

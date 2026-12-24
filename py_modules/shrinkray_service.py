@@ -19,9 +19,10 @@ import shutil
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 import shrinkray_messages as messages
 from shrinkray_engine.control import Progress, ShouldStop
@@ -35,6 +36,7 @@ from shrinkray_engine.model import (
     Damaged,
     EngineError,
     Game,
+    LibraryMissing,
     NoSpace,
     ToolFailed,
 )
@@ -52,25 +54,26 @@ from shrinkray_engine.store import Store, store_dir
 from shrinkray_engine.unpack import unpack
 from shrinkray_events import EVENT_GAP, Events, sendable
 from shrinkray_library import (
+    BUSY,
     Found,
     Survey,
+    advice,
     as_list,
     away_entry,
     compresses_next,
+    file_marks,
     free_space,
     libraries_of,
     list_entry,
     mark_occupied,
-    notes_of,
     read_game_patiently,
     refusal_of,
     refused_by_steam,
-    same_place,
     saved_bytes,
     state_of,
     survey,
 )
-from shrinkray_settings import Settings, known_mode
+from shrinkray_settings import Settings, known_mode, notes_of, problem_of
 
 STEAM_LOOK = 5.0  # seconds between two looks at a game's app manifest
 PACE_WINDOW = 30.0  # seconds of work that the time left is judged by
@@ -198,6 +201,7 @@ class Service:
         self.queue = deque()
         self.current: Optional[Job] = None
         self.running = frozenset()  # app ids of the games that run now
+        self.deleting = set()  # app ids whose archive or notes are being removed
         self.estimating: Optional[int] = None  # the app id
         self.wanted_estimate: Optional[object] = None  # of the latest request
         self.estimate_turn = threading.Lock()
@@ -245,7 +249,7 @@ class Service:
             running = self.running
         free = {}
         entries = []
-        for found in (*survey.games.values(), *survey.leftovers.values()):
+        for found in (*survey.games.values(), *survey.leftovers):
             library = found.game.library
             if library not in free:
                 free[library] = free_space(library)
@@ -257,7 +261,7 @@ class Service:
             elif any(each["appid"] == entry["appid"] for each in queue):
                 mark_occupied(entry, "queued")
             entries.append(entry)
-        away = [away_entry(appid, notes) for appid, notes in survey.away.items()]
+        away = [away_entry(each) for each in survey.away.values()]
         games = [entry for entry in entries if entry["state"] != "leftover"] + away
         return {
             "games": sorted(games, key=lambda entry: entry["name"].casefold()),
@@ -387,6 +391,8 @@ class Service:
                     raise Refused(messages.UNDO_RUNS)
                 if job.cancelled:
                     raise Refused(messages.ALREADY_CANCELLED)
+                if job.halted:
+                    raise Refused(job.halted)
                 job.cancelled = True
                 self.changed.notify_all()
                 self._show(job)
@@ -394,23 +400,73 @@ class Service:
             self.events.send("library_changed", {})
 
     @answers
-    def delete_archive(self, appid) -> dict:
+    def delete_archive(self, appid, library=None) -> dict:
+        """Delete a game's compressed files for good.
+
+        There can be some in more than one library. library is the one of the list
+        entry; without it, those of an uninstalled game come first.
+        """
         appid = _checked_appid(appid)
+        if library is not None and not isinstance(library, str):
+            raise Refused(messages.BAD_GAME)
+        with self._deleting(appid):
+            survey = self._survey()
+            found = self._find_archive(survey, appid, library)
+            refusal = refusal_of("delete", found, self._is_running(appid))
+            if refusal:
+                raise Refused(refusal)
+            try:
+                discard_archive(found.game)
+            except EngineError as error:
+                self.log.warning("%s: the archive was not deleted: %r", appid, error)
+                raise Refused(messages.explain(error, found.name, "delete")) from error
+            self.settings.replace(found.remembered, None)
+        self.events.send("library_changed", {})
+        is_installed = not found.is_leftover or found.is_elsewhere
+        return {"message": messages.deleted(found.name, is_installed)}
+
+    def _find_archive(
+        self, survey: Survey, appid: int, library: Optional[str]
+    ) -> Found:
+        for found in (*survey.leftovers, *survey.games.values()):
+            # The interface has the path as it could be sent.
+            place = sendable(str(found.game.library))
+            if found.game.appid == appid and library in (None, place):
+                return found
+        if library is not None:
+            raise Refused(messages.no_archive("this game"))
+        return self._find(survey, appid)
+
+    @answers
+    def forget_game(self, appid) -> None:
+        """Drop the notes about a game whose compressed files are not found.
+
+        This touches nothing on any drive. If they turn up again, they are listed
+        again.
+        """
+        appid = _checked_appid(appid)
+        with self._deleting(appid):
+            away = self._survey().away.get(appid)
+            if away is None:
+                raise Refused(messages.NOTHING_TO_FORGET)
+            try:
+                self.settings.replace_safely(away.notes, None)
+            except OSError as error:
+                self.log.error("%s was not forgotten: %r", appid, error)
+                raise Refused(messages.NOT_FORGOTTEN) from error
+        self.events.send("library_changed", {})
+
+    @contextmanager
+    def _deleting(self, appid: int) -> Iterator[None]:
+        """Keep jobs and estimates away from a game meanwhile."""
         with self.changed:
             self._refuse_if_taken(appid)
-        survey = self._survey()
-        found = survey.leftovers.get(appid) or self._find(survey, appid)
-        refusal = refusal_of("delete", found, self._is_running(appid))
-        if refusal:
-            raise Refused(refusal)
+            self.deleting.add(appid)
         try:
-            discard_archive(found.game)
-        except EngineError as error:
-            self.log.warning("the archive of %s was not deleted: %r", appid, error)
-            raise Refused(messages.explain(error, found.name, "delete")) from error
-        self.settings.replace_game(appid, survey.remembered.get(appid), None)
-        self.events.send("library_changed", {})
-        return {"message": messages.deleted(found.name, not found.is_leftover)}
+            yield
+        finally:
+            with self.changed:
+                self.deleting.discard(appid)
 
     @answers
     def set_running_games(self, appids) -> None:
@@ -454,6 +510,8 @@ class Service:
     def _refuse_if_busy_with(self, appid: int) -> None:
         if self.current and self.current.appid == appid:
             raise Refused(messages.working_on(self.current.name))
+        if appid in self.deleting:
+            raise Refused(messages.DELETING)
 
     def _refuse_if_taken(self, appid: int) -> None:
         self._refuse_if_busy_with(appid)
@@ -475,7 +533,9 @@ class Service:
             raise Refused(refusal)
         restores = not compresses_next(call, found.state)
         if found.updated and restores and not even_if_updated:
-            raise Refused(messages.updated(found.name), choice="updated")
+            raise Refused(
+                messages.updated(found.name, found.state), choice="updated"
+            )
         return found
 
     @staticmethod
@@ -483,10 +543,11 @@ class Service:
         """An installed game."""
         if appid in survey.games:
             return survey.games[appid]
-        if appid in survey.leftovers:
-            raise Refused(messages.leftover(survey.leftovers[appid].name))
+        for found in survey.leftovers:
+            if found.game.appid == appid:
+                raise Refused(refusal_of("decompress", found, False))
         if appid in survey.away:
-            raise Refused(messages.unavailable(survey.away[appid]["name"]))
+            raise Refused(survey.away[appid].reason)
         raise Refused(messages.not_installed("this game"))
 
     # The drives
@@ -498,16 +559,12 @@ class Service:
         """Bring the settings in line with the drives."""
         with self.changed:
             busy_with = self.current.appid if self.current else None
-        for appid, found in {**survey.games, **survey.leftovers}.items():
-            old = survey.remembered.get(appid)
-            if appid == busy_with or found.state is State.UNAVAILABLE:
-                continue
-            if found.has_archive:
-                notes = found.remembered or notes_of(found.game, None)
-                new = {**notes, "library": str(found.game.library)}
-                self.settings.replace_game(appid, old, new)
-            elif old and same_place(old["library"], found.game.library):
-                self.settings.replace_game(appid, old, None)
+        for found in survey.archives:
+            if found.state is not State.UNAVAILABLE:
+                self.settings.replace(found.remembered, _notes_here(found))
+        for notes in survey.gone:
+            if notes["appid"] != busy_with:
+                self.settings.replace(notes, None)
 
     # The worker
 
@@ -570,8 +627,8 @@ class Service:
     def _do(self, job: Job) -> Optional[tuple]:
         """Do a job, or turn it back if it is cancelled.
 
-        Returns (ok, message, the error if there was one), or None if the plugin
-        is being stopped.
+        Returns (ok, message, the problem to remember), or None if the plugin is
+        being stopped.
         """
         message = error = None
         try:
@@ -587,16 +644,16 @@ class Service:
             if self.stopping:
                 return None
             if job.halted:
-                return False, self._with_outcome(job, job.halted), None
+                return self._ended(job, job.halted)
         # Somebody else has made this archive, or is working with it now.
         is_foreign = isinstance(error, (AlreadyPacked, Busy))
         if self._is_cancelled(job) and not is_foreign:
-            return self._turn_back(job)
+            return self._turn_back(job, message if error is None else None)
         if error is None:
             return True, message, None
-        if message is None:
-            message = self._explain(job, error)
-        return False, message, error
+        if message is not None:
+            return False, message, problem_of("stopped", message)
+        return self._failed(job, error)
 
     def _is_cancelled(self, job: Job) -> bool:
         """Whether a job was cancelled. If not, it can't be any more."""
@@ -634,8 +691,10 @@ class Service:
             job.game = found.game
             job.compresses = compresses_next(job.kind, found.state)
             job.next_look = time.monotonic() + STEAM_LOOK
-        if found.problem:
-            self.settings.set_game(job.appid, {**found.remembered, "problem": None})
+        if found.has_archive:
+            self.settings.replace(
+                found.remembered, {**_notes_here(found), "problem": None}
+            )
         return found
 
     def _compress(self, job: Job, game: Game) -> str:
@@ -661,7 +720,14 @@ class Service:
         found = self._allowed("compress", job.appid)
         if found.game.depots != game.depots or found.game.library != game.library:
             raise Refused(messages.changed_during_check(job.name))
-        self.settings.set_game(job.appid, notes_of(game, as_list(game.depots)))
+        try:
+            self.settings.replace_safely(
+                self.settings.of(game.appid, game.library),
+                notes_of(game, as_list(game.depots)),
+            )
+        except OSError as error:
+            self.log.error("the notes about %s were not saved: %r", job.appid, error)
+            raise Refused(messages.NOTES_NOT_SAVED) from error
         result = self._run(
             job,
             "compress",
@@ -691,40 +757,47 @@ class Service:
             return 1.0
         return min(1.0, ratios.get(method, 1.0) * 1.2 + 0.05)
 
-    def _turn_back(self, job: Job) -> tuple:
+    def _turn_back(self, job: Job, ending: Optional[str]) -> Optional[tuple]:
         """Undo what a cancelled job did. What is on the drive tells what that is.
+
+        ending is what the user would have read if the job was not cancelled, and
+        None if it did not get that far.
 
         The engine's undo turns back whatever state a game is in. For a restore
         that has not begun, that would be the compression.
         """
         name = job.name
         if job.game is None:
-            return True, messages.cancelled(name, State.NONE), None
+            return True, messages.cancelled(name, State.NONE, []), None
         was_compressing = job.compresses
         state = state_of(job.game)
         if was_compressing:
             if state is State.NONE:
-                return True, messages.cancelled(name, state), None
+                return True, messages.cancelled(name, state, []), None
         elif state is State.PACKED:
-            return True, messages.cancelled(name, state), None
+            return True, messages.cancelled(name, state, []), None
         elif state is State.NONE:
-            return True, messages.too_late(name), None
+            ending = ending or messages.restored(name, [], True)
+            return True, messages.too_late(ending), None
         with self.changed:
             job.turning_back = True
             job.compresses = not was_compressing
             job.next_look = 0.0
+        kept = []
         try:
             self._run(
-                job, "turn_back", functools.partial(undo, job.game, self.bin_dir)
+                job,
+                "turn_back",
+                lambda progress, should_stop: undo(
+                    job.game, self.bin_dir, progress, should_stop, kept.append
+                ),
             )
         except Ended:
-            if job.halted:
-                return False, self._with_outcome(job, job.halted), None
-            return None
+            return self._ended(job, job.halted) if job.halted else None
         except EngineError as error:
             self.log.warning("turning back %s stopped: %r", job.appid, error)
-            return False, self._explain(job, error), error
-        return True, messages.cancelled(name, state_of(job.game)), None
+            return self._failed(job, error)
+        return True, messages.cancelled(name, state_of(job.game), kept), None
 
     def _run(self, job: Job, step: str, work: Callable[[Progress, ShouldStop], object]):
         """Let the engine work, and follow it. Raises Ended if it was stopped."""
@@ -803,48 +876,75 @@ class Service:
         except EngineError:
             return  # it is being written; a missing drive is found by the engine
         if now is None:
-            job.halted = messages.uninstalled_meanwhile(job.name)
-        elif refused_by_steam(now, job.compresses) or now.depots != game.depots:
-            job.halted = messages.steam_began(job.name)
+            halted = messages.uninstalled_meanwhile(job.name)
+        elif now.state_flags & BUSY or now.depots != game.depots:
+            halted = messages.steam_began(job.name)
+        elif not job.turning_back and refused_by_steam(now, job.compresses):
+            # A turn back goes on: it leaves the game as it was before the job.
+            halted = messages.steam_waits(job.name)
+        else:
+            return
+        with self.changed:
+            job.halted = halted
 
     # How a job ended
 
-    def _explain(self, job: Job, error: EngineError) -> str:
+    def _ended(self, job: Job, text: str) -> tuple:
+        """The end of a job that was stopped, but not by an error."""
+        return self._with_advice(job, text, problem_of("stopped", text), True)
+
+    def _failed(self, job: Job, error: EngineError) -> tuple:
+        """The end of a job by an error."""
         task = "compress" if job.compresses else "restore"
         text = messages.explain(error, job.name, task)
-        return text if messages.tells_all(error) else self._with_outcome(job, text)
+        if isinstance(error, (BadStore, Busy, LibraryMissing)):
+            # The list can tell these itself, and when they are over.
+            return False, text, None
+        problem = problem_of("stopped", text)
+        if isinstance(error, Conflict) and job.game:
+            marks = file_marks(job.game, error.paths)
+            problem = problem_of("conflict", text, marks)
+        elif isinstance(error, Damaged):
+            cause = error.__cause__
+            was_killed = isinstance(cause, ToolFailed) and cause.killed
+            kind = "unreadable" if job.compresses or was_killed else "damaged"
+            problem = problem_of(kind, text, again=len(error.chunks) == 1)
+        return self._with_advice(job, text, problem, messages.is_safe(error))
 
-    @staticmethod
-    def _with_outcome(job: Job, text: str) -> str:
-        state = state_of(job.game) if job.game else None
-        return f"{text} {messages.outcome(job.name, state)}".rstrip()
+    def _with_advice(
+        self, job: Job, text: str, problem: dict, is_safe: bool
+    ) -> tuple:
+        """Add what became of the game, and what can be done about it now."""
+        texts = [text]
+        if job.game is not None:
+            if is_safe:
+                texts.append(messages.outcome(job.name, state_of(job.game)))
+            try:
+                found = self._find(self._survey(), job.appid)
+                texts.append(advice(found, self._is_running(job.appid), problem))
+            except Refused as refusal:
+                texts.append(refusal.message)
+        return False, " ".join(filter(None, texts)), problem
 
     def _remember_end(
-        self, job: Job, ok: bool, message: str, error: Optional[Exception]
+        self, job: Job, ok: bool, message: str, problem: Optional[dict]
     ) -> None:
         """Keep what the user has to know the next time they look at the game."""
         if job.game is None:
             return
         state = state_of(job.game)
-        old = self.settings.games().get(job.appid)
+        old = self.settings.of(job.appid, job.game.library)
         if state is State.NONE:
-            self.settings.replace_game(job.appid, old, None)
+            self.settings.replace(old, None)
         elif state is not State.UNAVAILABLE and not ok:
-            problem = {"kind": _problem_kind(error), "message": message}
-            if message == messages.UNEXPECTED:
-                problem = None  # what the list says without one is of more use
             notes = old or notes_of(job.game, None)
-            self.settings.replace_game(job.appid, old, {**notes, "problem": problem})
+            self.settings.replace(old, {**notes, "problem": problem})
 
 
-def _problem_kind(error: Optional[Exception]) -> str:
-    if isinstance(error, Conflict):
-        return "conflict"
-    if isinstance(error, (Damaged, BadStore)):
-        cause = error.__cause__
-        if not (isinstance(cause, ToolFailed) and cause.killed):
-            return "damaged"
-    return "stopped"
+def _notes_here(found: Found) -> dict:
+    """The notes about an archive, with the place where it is now."""
+    here = notes_of(found.game, None)
+    return {**(found.remembered or here), "library": here["library"]}
 
 
 def _checked_appid(appid) -> int:

@@ -20,7 +20,9 @@ from shrinkray_engine.model import (
     EngineError,
     InstallFolderMissing,
     LibraryMissing,
+    NewerStore,
     NoSpace,
+    OtherFolder,
     UnsafePath,
 )
 from shrinkray_engine.paths import (
@@ -653,3 +655,31 @@ def test_the_stores_of_a_library_without_any_or_gone(fake_game, tmp_path):
     assert stored_appids(fake_game({}).library) == []
     with pytest.raises(model.LibraryMissing):
         stored_appids(tmp_path / "card")
+
+
+@pytest.mark.parametrize(
+    "version, kind", [(2, NewerStore), (0, BadStore), ("2", BadStore)]
+)
+def test_a_manifest_of_another_version(tmp_path, version, kind):
+    """One from a newer ShrinkRay is not damaged."""
+    store = Store(tmp_path)
+    changed = {**manifest_with(), "version": version, "new": "field"}
+    (tmp_path / "manifest.json").write_text(json.dumps(changed))
+    with pytest.raises(BadStore) as caught:
+        store.read_manifest()
+    assert type(caught.value) is kind
+
+
+def test_whose_a_store_is(tmp_path):
+    folder = tmp_path / "steamapps" / "common" / "Fake Game"
+    game = model.Game(480, "Fake Game", tmp_path, folder, 0, 0)
+    (tmp_path / "steamapps").mkdir()
+    store = Store(store_dir(game))
+    store.write_manifest(manifest_with())
+    assert store.read_manifest_of(game)["appid"] == 480
+    with pytest.raises(OtherFolder) as caught:
+        store.read_manifest_of(replace(game, install_dir=folder.with_name("New")))
+    assert (caught.value.before, caught.value.now) == ("Fake Game", "New")
+    with pytest.raises(BadStore) as caught:
+        store.read_manifest_of(replace(game, appid=481))
+    assert type(caught.value) is BadStore
