@@ -32,6 +32,7 @@ CALLS = {
     "get_update_mode": (GAME,),
     "save_update_mode": (GAME, 1),
     "clear_update_mode": (GAME,),
+    "add_log": ("a line",),
 }
 
 

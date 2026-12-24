@@ -81,6 +81,7 @@ from shrinkray_settings import Settings, known_mode, notes_of, problem_of
 STEAM_LOOK = 5.0  # seconds between two looks at a game's app manifest
 PACE_WINDOW = 30.0  # seconds of work that the time left is judged by
 PACE_LEAST = 3.0
+LINE_LENGTH = 1000  # of a line from the interface in the log
 
 
 class Refused(Exception):
@@ -209,7 +210,8 @@ class Service:
         self.estimating: Optional[int] = None  # the app id
         self.wanted_estimate: Optional[object] = None  # of the latest request
         self.estimate_turn = threading.Lock()
-        self.ratios = {}  # app id -> (depots, {method: ratio}) of its last estimate
+        # Of the last estimate: app id -> (depots, {method: ratio}, {method: seconds})
+        self.estimated = {}
         self.stopping = False
         # A daemon, or Decky's process could not end while it waits for a drive.
         self.worker = threading.Thread(target=self._work, daemon=True, name="jobs")
@@ -318,8 +320,9 @@ class Service:
             each.method: 1 - each.saved_bytes / total if total else 1.0
             for each in estimates
         }
+        seconds = {each.method: each.restore_seconds for each in estimates}
         with self.changed:
-            self.ratios[appid] = (game.depots, ratios)
+            self.estimated[appid] = (game.depots, ratios, seconds)
         return {
             "estimates": [
                 {
@@ -342,6 +345,17 @@ class Service:
     def cancel_estimates(self) -> None:
         with self.changed:
             self.wanted_estimate = None
+
+    @answers
+    def add_log(self, line) -> None:
+        """Write a line of the interface to the log. It can hold anything."""
+        if not isinstance(line, str):
+            raise Refused(messages.BAD_LINE)
+        # Nothing in it may look like another line, or do something in a terminal.
+        text = "".join(
+            each if each.isprintable() else " " for each in line[:LINE_LENGTH]
+        )
+        self.log.info("interface: %s", text)
 
     # Calls: jobs
 
@@ -424,7 +438,7 @@ class Service:
             except EngineError as error:
                 self.log.warning("%s: the archive was not deleted: %r", appid, error)
                 raise Refused(messages.explain(error, found.name, "delete")) from error
-            self._drop_notes(found.archive_id)
+            self._drop_notes(found.archive_id, found.game)
         self.events.send("library_changed", {})
         is_installed = not found.is_leftover or found.is_elsewhere
         return {"message": messages.deleted(found.name, is_installed)}
@@ -577,13 +591,19 @@ class Service:
                     notes = _notes_here(found)
                 self.settings.replace(found.remembered, notes)
 
-    def _drop_notes(self, archive_id: Optional[str]) -> None:
-        """Forget an archive that was just removed, unless there is a copy."""
+    def _drop_notes(self, archive_id: Optional[str], game: Game) -> None:
+        """Forget an archive of this game that was just removed.
+
+        If there is a copy, it keeps the notes, but not the other's problem: that
+        could allow to delete it.
+        """
         notes = self.settings.of(archive_id) if archive_id else None
-        if notes is not None and not any(
-            found.archive_id == archive_id for found in self._survey().archives
-        ):
+        if notes is None:
+            return
+        if not any(found.archive_id == archive_id for found in self._survey().archives):
             self.settings.replace(notes, None)
+        elif is_at(notes, game):
+            self.settings.replace(notes, {**notes, "problem": None})
 
     # The worker
 
@@ -740,10 +760,17 @@ class Service:
         found = self._allowed("compress", job.appid)
         if found.game.depots != game.depots or found.game.library != game.library:
             raise Refused(messages.changed_during_check(job.name))
+        _, seconds = self._last_estimate(game)
+
         def work(progress: Progress, should_stop: ShouldStop) -> object:
             # Not before, because the job can be paused or stopped until here.
             job.archive_id = new_archive_id()
-            notes = notes_of(job.archive_id, game, as_list(game.depots))
+            notes = notes_of(
+                job.archive_id,
+                game,
+                as_list(game.depots),
+                restore_seconds=seconds.get(job.method),
+            )
             try:
                 self.settings.replace_safely(None, notes)
             except OSError as error:
@@ -771,11 +798,14 @@ class Service:
 
         The estimate is about the whole game, and one file can be worse.
         """
-        with self.changed:
-            depots, ratios = self.ratios.get(game.appid, (None, {}))
-        if depots != game.depots:
-            return 1.0
+        ratios, _ = self._last_estimate(game)
         return min(1.0, ratios.get(method, 1.0) * 1.2 + 0.05)
+
+    def _last_estimate(self, game: Game) -> tuple:
+        """Its ratios and restore times by method. Empty if of another version."""
+        with self.changed:
+            depots, *estimated = self.estimated.get(game.appid, (None, {}, {}))
+        return tuple(estimated) if depots == game.depots else ({}, {})
 
     def _turn_back(self, job: Job, ending: Optional[str]) -> Optional[tuple]:
         """Undo what a cancelled job did. What is on the drive tells what that is.
@@ -955,7 +985,7 @@ class Service:
         state, _, archive_id = look_at_store(job.game)
         if state is State.NONE or archive_id not in (None, job.archive_id):
             # Or another worker was first, and the job has made no archive.
-            self._drop_notes(job.archive_id)
+            self._drop_notes(job.archive_id, job.game)
         elif archive_id is not None and not ok:
             old = self.settings.of(archive_id)
             notes = old or notes_of(archive_id, job.game, None)
@@ -963,9 +993,13 @@ class Service:
 
 
 def _notes_here(found: Found) -> dict:
-    """The notes about an archive, with the place where it is now."""
+    """The notes about an archive, with the place where it is now.
+
+    found.problem is the remembered one if it is true for this archive.
+    """
     here = notes_of(found.archive_id, found.game, None)
-    return {**(found.remembered or here), "library": here["library"]}
+    notes = found.remembered or here
+    return {**notes, "library": here["library"], "problem": found.problem}
 
 
 def _checked_appid(appid) -> int:

@@ -303,19 +303,25 @@ def survey(steam_root: Path, remembered: list, log: logging.Logger) -> Survey:
     ]
 
     shown = {*games, *(each.game.appid for each in leftovers)}
-    away = {}
+    ranked = {}  # app id -> [(rank, Away)]
     for notes in remembered:
         if notes["appid"] in shown:
             continue
         name, place = notes["name"], os.path.realpath(notes["library"])
         if place in read:
-            found = Away(notes, messages.not_found(name))
+            rank, found = 2, Away(notes, messages.not_found(name))
         elif place in failed or _refuses(place):
             # Its archive is probably still there.
-            found = Away(notes, messages.unreadable(name), can_forget=False)
+            rank, found = 0, Away(notes, messages.unreadable(name), can_forget=False)
         else:
-            found = Away(notes, messages.away(name))
-        away.setdefault(notes["appid"], found)
+            rank, found = 1, Away(notes, messages.away(name))
+        ranked.setdefault(notes["appid"], []).append((rank, found))
+    # Where nothing was found, there may never be anything again. Such old notes
+    # must not hide a drive that only has to be put back.
+    away = {
+        appid: min(every, key=lambda each: each[0])[1]
+        for appid, every in ranked.items()
+    }
     return Survey(_with_shared_folders(games), leftovers, away, archives)
 
 
@@ -415,9 +421,12 @@ def _with_notes(archives: list, remembered: list) -> list:
     for found in archives:
         notes = by_id.get(found.archive_id)
         if notes is not None:
-            # If a drive was copied, only one of the two had the problem.
-            is_the_one = count[found.archive_id] == 1 or is_at(notes, found.game)
-            problem = _problem_now(found, notes) if is_the_one else None
+            problem = _problem_now(found, notes)
+            if problem and not is_at(notes, found.game):
+                # If a drive was copied, only one of the two had the problem. The
+                # other can be out. Then only a conflict can be checked.
+                if problem["kind"] == "damaged" or count[found.archive_id] > 1:
+                    problem = None
             found = replace(found, remembered=notes, problem=problem)
         every.append(found)
     return every
@@ -500,6 +509,7 @@ def list_entry(found: Found, is_running: bool, free: Optional[int]) -> dict:
         "problem": None,
         "reason": _reason(found, refusals),
         "restore_needs": None,
+        "restore_seconds": None,
         "free": free,
     }
     if found.has_problem("conflict") or found.has_problem("damaged"):
@@ -513,6 +523,9 @@ def list_entry(found: Found, is_running: bool, free: Optional[int]) -> dict:
                 entry["saved_bytes"] = saved_bytes(store)
             if not found.is_leftover:
                 entry["restore_needs"] = space_needed(store)
+        # It is about a whole restore, not about the rest of an interrupted one.
+        if found.state is State.PACKED and found.remembered and not found.is_leftover:
+            entry["restore_seconds"] = found.remembered["restore_seconds"]
     return entry
 
 
@@ -615,6 +628,7 @@ def away_entry(away: Away) -> dict:
         "problem": None,
         "reason": away.reason,
         "restore_needs": None,
+        "restore_seconds": None,
         "free": None,
     }
 

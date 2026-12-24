@@ -251,6 +251,7 @@ def test_compress_and_decompress(ready):
         "problem": None,
         "reason": None,
         "restore_needs": None,
+        "restore_seconds": None,
         "free": 99 * GB,
     }
     end = ready.do("compress", GAME, "balanced")
@@ -1275,6 +1276,8 @@ def test_no_steam_at_all(tmp_path, deck):
         '{"games": [{"id": "ID", "appid": 480, "name": "x", "library": "/x\\u0000"}]}',
         '{"games": [{"id": "ID", "appid": 480, "name": "x", "library": "/x", '
         '"depots": [[1]]}]}',
+        '{"games": [{"id": "ID", "appid": 480, "name": "x", "library": "/x", '
+        '"depots": null, "problem": null, "restore_seconds": NaN}]}',
         "\udcff",
     ],
 )
@@ -1380,6 +1383,36 @@ def test_an_estimate_tells_how_much_room_to_ask_for(ready, monkeypatch):
     ready.describe(depots=[(481, 1), (482, 1)])  # another version of the game
     ready.do("compress", GAME, "fast")
     assert asked[1] == 1
+
+
+def test_an_entry_tells_how_long_the_restore_takes(ready):
+    [each] = [
+        each
+        for each in ready.service.get_estimates(GAME)["estimates"]
+        if each["method"] == "balanced"
+    ]
+    assert ready.entry()["restore_seconds"] is None
+    ready.do("compress", GAME, "balanced")
+    assert ready.entry()["restore_seconds"] == each["restore_seconds"] >= 1
+    ready.start()
+    assert ready.entry()["restore_seconds"] == each["restore_seconds"]
+    # Of an interrupted restore, nobody knows how much is left.
+    stop_at(ready, "unpack", 3)
+    ready.service.decompress(GAME)
+    wait_until(lambda: ready.service.stopped)
+    ready.start()
+    entry = ready.entry()
+    assert entry["state"] == "interrupted" and entry["restore_seconds"] is None
+
+
+@pytest.mark.parametrize("is_old", [False, True])
+def test_a_time_that_nobody_knows(ready, is_old):
+    if is_old:
+        ready.service.get_estimates(GAME)
+        ready.describe(depots=[(481, 1), (482, 1)])  # another version of the game
+    ready.do("compress", GAME, "fast")
+    entry = ready.entry()
+    assert entry["state"] == "compressed" and entry["restore_seconds"] is None
 
 
 def slow_estimate(monkeypatch):

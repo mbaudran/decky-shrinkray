@@ -10,6 +10,7 @@ The calls are in py_modules/shrinkray_service.py. This only knows Decky.
     delete_archive(appid, library), forget_game(appid)
     set_running_games(appids)
     get_update_mode(appid), save_update_mode(appid, mode), clear_update_mode(appid)
+    add_log(line)
 
 Each answer is {"ok": True, ...} or {"ok": False, "message": ...}. The events are
 job_progress, job_finished and library_changed, with one dict each.
@@ -65,7 +66,7 @@ class Plugin:
     async def set_running_games(self, appids=None):
         return self._now("set_running_games", appids)
 
-    # These read or write drives, so they must not run on Decky's loop.
+    # These read or write files, so they must not run on Decky's loop.
 
     async def list_games(self):
         return await self._on_thread("list_games")
@@ -99,6 +100,9 @@ class Plugin:
 
     async def clear_update_mode(self, appid=None):
         return await self._on_thread("clear_update_mode", appid)
+
+    async def add_log(self, line=None):
+        return await self._on_thread("add_log", line)
 
     def _now(self, call, *args):
         if self.service is None:

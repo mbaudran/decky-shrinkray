@@ -13,6 +13,7 @@ from shrinkray_engine.model import Game
 
 
 VERSION = 1
+MAX_SECONDS = 10**9  # no restore takes longer, so more is a mistake
 
 
 def notes_of(
@@ -20,11 +21,13 @@ def notes_of(
     game: Game,
     depots: Optional[list],
     problem: Optional[dict] = None,
+    restore_seconds: Optional[float] = None,
 ) -> dict:
     """What to remember of an archive. library is where it was seen last.
 
     depots are those the game had when the compression began, or None if unknown.
     problem is how its last job ended, as problem_of gives it, or None.
+    restore_seconds is how long a whole restore should take, or None if unknown.
     """
     return {
         "id": archive_id,
@@ -33,6 +36,7 @@ def notes_of(
         "library": os.path.realpath(game.library),
         "depots": depots,
         "problem": problem,
+        "restore_seconds": restore_seconds,
     }
 
 
@@ -218,7 +222,13 @@ def known_notes(value) -> Optional[dict]:
         "library": library,
         "depots": depots,
         "problem": _known_problem(value.get("problem")),
+        "restore_seconds": _known_seconds(value.get("restore_seconds")),
     }
+
+
+def _known_seconds(value) -> Optional[float]:
+    is_number = type(value) in (int, float)
+    return value if is_number and 0 <= value <= MAX_SECONDS else None
 
 
 def _known_problem(value) -> Optional[dict]:

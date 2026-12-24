@@ -212,6 +212,87 @@ def test_a_conflict_moves_with_its_card_but_not_to_a_copy(deck, card):  # noqa: 
     assert entry["library"] == str(moved) and entry["problem"] == "conflict"
 
 
+@pytest.fixture
+def damaged(deck, card):  # noqa: F811
+    """A restore gave back all it could. A copy, made before, is whole."""
+    deck.do("compress", GAME, "fast")
+    stop_at(deck, "unpack", 3)
+    deck.service.decompress(GAME)
+    wait_until(lambda: deck.service.stopped)
+    deck.hook = lambda step, count: None
+    copy = deck.folder / "copy"
+    shutil.copytree(card, copy)
+    flip(sorted(deck.store().glob("0*.lz4"))[-1])
+    deck.start()
+    assert not deck.do("resume", GAME)["ok"]
+    entry = deck.entry()
+    assert entry["problem"] == "damaged" and entry["can_delete"]
+    return deck
+
+
+@pytest.mark.parametrize("way", ["deleted", "deleted alone", "taken out"])
+def test_damage_does_not_move_to_a_copy(damaged, card, way):  # noqa: F811
+    """The permission to delete would come with it."""
+    copy = damaged.folder / "copy"
+    if way == "deleted alone":
+        assert damaged.service.delete_archive(GAME, str(card))["ok"]
+        shutil.rmtree(card)
+        copy.rename(card)  # the card of the copy, at the same place
+        copy = card
+    else:
+        damaged.steam.add_libraries(card, copy)
+        assert damaged.entry()["problem"] == "damaged"
+        if way == "deleted":
+            assert damaged.service.delete_archive(GAME, str(card))["ok"]
+        else:
+            card.rename(damaged.folder / "out")
+    for _ in range(2):  # the first look moves the notes
+        entry = damaged.entry()
+        assert entry["library"] == str(copy) and entry["state"] == "interrupted"
+        assert entry["problem"] is None and not entry["can_delete"]
+    assert not damaged.service.delete_archive(GAME)["ok"]
+    assert damaged.do("resume", GAME)["ok"]
+
+
+def test_a_conflict_ends_with_the_archive_that_had_it(deck, card):  # noqa: F811
+    deck.do("compress", GAME, "fast")
+    (deck.paths[GAME][2] / "a.pak").write_bytes(b"newer")
+    assert not deck.do("decompress", GAME)["ok"]
+    copy = deck.folder / "copy"
+    shutil.copytree(card, copy)
+    deck.steam.add_libraries(card, copy)
+    assert deck.service.delete_archive(GAME, str(card))["ok"]
+    entry = deck.entry()
+    assert entry["library"] == str(copy) and entry["problem"] is None
+    assert not entry["can_delete"]
+
+
+def test_deleting_a_copy_keeps_the_problem_of_the_other(deck, card):  # noqa: F811
+    deck.do("compress", GAME, "fast")
+    copy = deck.folder / "copy"
+    shutil.copytree(card, copy)
+    (deck.paths[GAME][2] / "a.pak").write_bytes(b"newer")
+    assert not deck.do("decompress", GAME)["ok"]
+    deck.steam.add_libraries(copy, card)
+    deck.steam.add_game(GAME, library=copy, depots=[(481, 2)])
+    before = remembered(deck)
+    assert deck.service.delete_archive(GAME, str(copy))["ok"]
+    assert remembered(deck) == before
+    assert deck.entry()["library"] == str(card)
+    assert deck.entry()["problem"] == "conflict"
+
+
+def test_a_damaged_card_at_another_place_is_tried_again(damaged, card):  # noqa: F811
+    """It could be a copy. Continue tells whether it is not."""
+    moved = card.with_name("moved")
+    card.rename(moved)
+    damaged.steam.add_libraries(moved)
+    entry = damaged.entry()
+    assert entry["can_resume"] and not entry["can_delete"]
+    assert not damaged.do("resume", GAME)["ok"]
+    assert damaged.entry()["can_delete"]
+
+
 def forget_all_but(deck, library):  # noqa: F811
     """As if the settings had lost the notes about the other archives."""
     assert deck.service.stop(PATIENCE)
@@ -414,6 +495,30 @@ def test_a_drive_that_is_gone_for_good(deck, card):  # noqa: F811
     deck.assert_whole()
 
 
+def test_old_notes_do_not_hide_a_card_that_is_out(deck, tmp_path):  # noqa: F811
+    places = [tmp_path / name for name in ("read", "away", "refused")]
+    for place in places:
+        (place / "steamapps").mkdir(parents=True)
+    deck.steam.add_libraries(*places)
+    deck.start()
+    for place in places:
+        deck.install(library=place)
+        assert deck.do("compress", GAME, "fast")["ok"]
+        restored_and_gone(deck)
+    assert len(remembered(deck)) == 3
+    places[1].rename(tmp_path / "out")
+    (places[2] / "steamapps").rename(tmp_path / "aside")
+    (places[2] / "steamapps").symlink_to("steamapps")  # can't be looked at
+    entry = deck.entry()
+    assert "can't be read" in entry["reason"] and not entry["can_forget"]
+    assert not deck.service.forget_game(GAME)["ok"]
+    (places[2] / "steamapps").unlink()
+    (tmp_path / "aside").rename(places[2] / "steamapps")
+    assert "is not there" in deck.entry()["reason"]
+    assert deck.service.forget_game(GAME)["ok"]
+    assert "another card" in deck.entry()["reason"]
+
+
 def test_only_what_is_not_found_can_be_forgotten(two, card):  # noqa: F811
     before = remembered(two)
     entry = two.entry()
@@ -506,7 +611,7 @@ def test_texts_only_name_buttons_that_work(tmp_path, state, flags, depot, proble
     trouble = state if isinstance(state, BadStore) else None
     state = None if trouble else state
     problem = PROBLEMS[problem] and {"files": {}, "again": False, **PROBLEMS[problem]}
-    notes = {"depots": [[481, 1]], "problem": problem}
+    notes = notes_of("a" * 32, game, [[481, 1]], problem)
     named = set()
     for more in (
         {},
@@ -1079,3 +1184,66 @@ def test_flipped_bits_and_the_way_out(packed):  # noqa: F811
     assert buttons_in(end["message"]) == {"Continue", "Delete"}
     assert_buttons_work(entry)
     assert entry["free"] == 99 * GB
+
+
+@pytest.mark.parametrize("seconds", [0, 7, 7.5])
+def test_a_time_is_remembered(tmp_path, seconds):
+    assert load_seconds(tmp_path, json.dumps(seconds)) == seconds
+
+
+@pytest.mark.parametrize(
+    "text", ["null", "true", '"7"', "[7]", "-1", "NaN", "Infinity", "1e999", "9" * 400]
+)
+def test_a_time_that_makes_no_sense(tmp_path, text):
+    """The rest of the notes still counts."""
+    assert load_seconds(tmp_path, text) is None
+
+
+def load_seconds(folder, text):
+    game = Game(GAME, "G", folder, folder, 0, 0)
+    notes = json.dumps(notes_of("a" * 32, game, [[481, 1]], restore_seconds="HERE"))
+    path = folder / "settings.json"
+    path.write_text('{"games": [%s]}' % notes.replace('"HERE"', text))
+    [loaded] = Settings(path, logging.getLogger("test")).games()
+    assert loaded["depots"] == [[481, 1]]
+    return loaded["restore_seconds"]
+
+
+def test_notes_from_before_there_were_times(tmp_path):
+    game = Game(GAME, "G", tmp_path, tmp_path, 0, 0)
+    old = notes_of("a" * 32, game, [[481, 1]])
+    del old["restore_seconds"]
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"games": [old], "update_modes": {}}))
+    [loaded] = Settings(path, logging.getLogger("test")).games()
+    assert loaded == {**old, "restore_seconds": None}
+
+
+# The interface's log
+
+
+def logged(deck, caplog, line):  # noqa: F811
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="test"):
+        answer = deck.service.add_log(line)
+    return answer, [record.getMessage() for record in caplog.records]
+
+
+@pytest.mark.parametrize(
+    "line, text",
+    [
+        ("Größe 100 % %s {}", "Größe 100 % %s {}"),
+        ("a\r\n[ERROR] b", "a  [ERROR] b"),
+        ("\x1b[2J\0\t\x85\u2028\u2029|\u202e|\ud800", " [2J     | | "),
+        ("x" * 1001, "x" * 1000),
+        ("", ""),
+    ],
+)
+def test_a_line_from_the_interface(ready, caplog, line, text):  # noqa: F811
+    assert logged(ready, caplog, line) == ({"ok": True}, [f"interface: {text}"])
+
+
+@pytest.mark.parametrize("line", [None, 7, b"x", ["x"], {"x": "y"}])
+def test_only_text_gets_into_the_log(ready, caplog, line):  # noqa: F811
+    answer, lines = logged(ready, caplog, line)
+    assert not answer["ok"] and answer["message"] and lines == []

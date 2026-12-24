@@ -46,6 +46,7 @@ UNEXPECTED = "Something unexpected went wrong; the details are in ShrinkRay's lo
 BAD_GAME = "ShrinkRay was asked about something that is not a game."
 BAD_METHOD = "ShrinkRay doesn't know this compression method."
 BAD_MODE = "This is not an update setting that Steam has."
+BAD_LINE = "ShrinkRay can only write text to its log."
 BAD_RUNNING = "ShrinkRay was not told properly which games are running."
 MODE_NOT_SAVED = (
     "Your update setting for this game could not be saved, so ShrinkRay should not "
