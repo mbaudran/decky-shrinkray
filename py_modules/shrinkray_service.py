@@ -27,6 +27,7 @@ from typing import Callable, Iterator, Optional
 import shrinkray_messages as messages
 from shrinkray_engine.control import Progress, ShouldStop
 from shrinkray_engine.estimate import estimate, worth_it
+from shrinkray_engine.manifest import new_archive_id
 from shrinkray_engine.methods import METHODS, find_tool
 from shrinkray_engine.model import (
     AlreadyPacked,
@@ -63,8 +64,10 @@ from shrinkray_library import (
     compresses_next,
     file_marks,
     free_space,
+    is_at,
     libraries_of,
     list_entry,
+    look_at_store,
     mark_occupied,
     read_game_patiently,
     refusal_of,
@@ -156,6 +159,7 @@ class Job:
     halted: Optional[str] = None  # why Steam made it stop
 
     game: Optional[Game] = None  # once it is allowed to begin
+    archive_id: Optional[str] = None  # once there is one, or will be at once
     compresses: bool = False  # the direction it is working in now
     next_look: float = 0.0  # when to look at Steam's app manifest again
 
@@ -420,7 +424,7 @@ class Service:
             except EngineError as error:
                 self.log.warning("%s: the archive was not deleted: %r", appid, error)
                 raise Refused(messages.explain(error, found.name, "delete")) from error
-            self.settings.replace(found.remembered, None)
+            self._drop_notes(found.archive_id)
         self.events.send("library_changed", {})
         is_installed = not found.is_leftover or found.is_elsewhere
         return {"message": messages.deleted(found.name, is_installed)}
@@ -449,6 +453,8 @@ class Service:
             away = self._survey().away.get(appid)
             if away is None:
                 raise Refused(messages.NOTHING_TO_FORGET)
+            if not away.can_forget:
+                raise Refused(away.reason)
             try:
                 self.settings.replace_safely(away.notes, None)
             except OSError as error:
@@ -556,15 +562,28 @@ class Service:
         return survey(self.steam_root, self.settings.games(), self.log)
 
     def _remember_what_is_there(self, survey: Survey) -> None:
-        """Bring the settings in line with the drives."""
-        with self.changed:
-            busy_with = self.current.appid if self.current else None
+        """Note every archive, and where it is now.
+
+        Notes whose archive is not there stay: it can be on another card that is
+        mounted at the same place at other times.
+        """
         for found in survey.archives:
-            if found.state is not State.UNAVAILABLE:
-                self.settings.replace(found.remembered, _notes_here(found))
-        for notes in survey.gone:
-            if notes["appid"] != busy_with:
-                self.settings.replace(notes, None)
+            if found.archive_id is not None:
+                notes = found.remembered
+                if notes is None or not any(
+                    each.archive_id == found.archive_id and is_at(notes, each.game)
+                    for each in survey.archives
+                ):
+                    notes = _notes_here(found)
+                self.settings.replace(found.remembered, notes)
+
+    def _drop_notes(self, archive_id: Optional[str]) -> None:
+        """Forget an archive that was just removed, unless there is a copy."""
+        notes = self.settings.of(archive_id) if archive_id else None
+        if notes is not None and not any(
+            found.archive_id == archive_id for found in self._survey().archives
+        ):
+            self.settings.replace(notes, None)
 
     # The worker
 
@@ -689,6 +708,7 @@ class Service:
         found = self._allowed(job.kind, job.appid, job.even_if_updated)
         with self.changed:
             job.game = found.game
+            job.archive_id = found.archive_id
             job.compresses = compresses_next(job.kind, found.state)
             job.next_look = time.monotonic() + STEAM_LOOK
         if found.has_archive:
@@ -720,18 +740,16 @@ class Service:
         found = self._allowed("compress", job.appid)
         if found.game.depots != game.depots or found.game.library != game.library:
             raise Refused(messages.changed_during_check(job.name))
-        try:
-            self.settings.replace_safely(
-                self.settings.of(game.appid, game.library),
-                notes_of(game, as_list(game.depots)),
-            )
-        except OSError as error:
-            self.log.error("the notes about %s were not saved: %r", job.appid, error)
-            raise Refused(messages.NOTES_NOT_SAVED) from error
-        result = self._run(
-            job,
-            "compress",
-            lambda progress, should_stop: pack(
+        def work(progress: Progress, should_stop: ShouldStop) -> object:
+            # Not before, because the job can be paused or stopped until here.
+            job.archive_id = new_archive_id()
+            notes = notes_of(job.archive_id, game, as_list(game.depots))
+            try:
+                self.settings.replace_safely(None, notes)
+            except OSError as error:
+                self.log.error("no notes about %s were saved: %r", job.appid, error)
+                raise Refused(messages.NOTES_NOT_SAVED) from error
+            return pack(
                 game,
                 files,
                 method,
@@ -740,8 +758,10 @@ class Service:
                 should_stop,
                 chunk_size=self.chunk_size,
                 expected_ratio=ratio,
-            ),
-        )
+                archive_id=job.archive_id,
+            )
+
+        result = self._run(job, "compress", work)
         return messages.compressed(
             job.name, result.original_bytes - result.compressed_bytes
         )
@@ -932,18 +952,19 @@ class Service:
         """Keep what the user has to know the next time they look at the game."""
         if job.game is None:
             return
-        state = state_of(job.game)
-        old = self.settings.of(job.appid, job.game.library)
-        if state is State.NONE:
-            self.settings.replace(old, None)
-        elif state is not State.UNAVAILABLE and not ok:
-            notes = old or notes_of(job.game, None)
+        state, _, archive_id = look_at_store(job.game)
+        if state is State.NONE or archive_id not in (None, job.archive_id):
+            # Or another worker was first, and the job has made no archive.
+            self._drop_notes(job.archive_id)
+        elif archive_id is not None and not ok:
+            old = self.settings.of(archive_id)
+            notes = old or notes_of(archive_id, job.game, None)
             self.settings.replace(old, {**notes, "problem": problem})
 
 
 def _notes_here(found: Found) -> dict:
     """The notes about an archive, with the place where it is now."""
-    here = notes_of(found.game, None)
+    here = notes_of(found.archive_id, found.game, None)
     return {**(found.remembered or here), "library": here["library"]}
 
 

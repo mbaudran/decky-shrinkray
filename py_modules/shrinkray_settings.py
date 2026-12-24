@@ -8,6 +8,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Optional
 
+from shrinkray_engine.manifest import is_archive_id
 from shrinkray_engine.model import Game
 
 
@@ -15,14 +16,18 @@ VERSION = 1
 
 
 def notes_of(
-    game: Game, depots: Optional[list], problem: Optional[dict] = None
+    archive_id: str,
+    game: Game,
+    depots: Optional[list],
+    problem: Optional[dict] = None,
 ) -> dict:
-    """What to remember of a game that has compressed files.
+    """What to remember of an archive. library is where it was seen last.
 
-    depots are those it had when the compression began, or None if unknown.
+    depots are those the game had when the compression began, or None if unknown.
     problem is how its last job ended, as problem_of gives it, or None.
     """
     return {
+        "id": archive_id,
         "appid": game.appid,
         "name": game.name,
         "library": os.path.realpath(game.library),
@@ -48,15 +53,15 @@ def problem_of(
 class Settings:
     """The plugin's notes, in one file that is replaced in a single step.
 
-    There can be more than one archive of a game, in different libraries. So
-    notes are about one app id in one library.
+    There can be more than one archive of a game, and a card can be mounted
+    anywhere. So notes are about the archive with one id.
     """
 
     def __init__(self, path: Path, log: logging.Logger):
         self.path = Path(path)
         self.log = log
         self.lock = threading.Lock()
-        self._games = {}  # (app id, library) -> notes
+        self._games = {}  # archive id -> notes
         self._modes = {}
         self._keeps_old_file = False  # it has something that a save would lose
         self._load()
@@ -77,7 +82,7 @@ class Settings:
         for value in games if isinstance(games, list) else ():
             notes = known_notes(value)
             if notes is not None:
-                self._games[_key(notes)] = notes
+                self._games[notes["id"]] = notes
         for key, value in modes.items() if isinstance(modes, dict) else ():
             if key.isascii() and key.isdigit() and known_mode(value) is not None:
                 self._modes[int(key)] = value
@@ -90,15 +95,15 @@ class Settings:
         with self.lock:
             return list(self._games.values())
 
-    def of(self, appid: int, library: Path) -> Optional[dict]:
+    def of(self, archive_id: str) -> Optional[dict]:
         with self.lock:
-            return self._games.get((appid, os.path.realpath(library)))
+            return self._games.get(archive_id)
 
     def replace(self, old: Optional[dict], new: Optional[dict]) -> None:
         """Change the notes of one archive, unless someone else did so meanwhile.
 
-        old or new can be None. If they can't be saved, they still count until
-        the plugin ends.
+        old or new can be None. Both are about the same archive. If they can't be
+        saved, they still count until the plugin ends.
         """
         with self.lock:
             if self._change(old, new):
@@ -116,17 +121,13 @@ class Settings:
                     raise
 
     def _change(self, old: Optional[dict], new: Optional[dict]) -> bool:
-        if old == new:
+        archive_id = (old or new or {}).get("id")
+        if old == new or self._games.get(archive_id) != old:
             return False
-        if old is not None and self._games.get(_key(old)) != old:
-            return False
-        if new is not None and (old is None or _key(new) != _key(old)):
-            if _key(new) in self._games:
-                return False  # these are about another archive
-        if old is not None:
-            del self._games[_key(old)]
-        if new is not None:
-            self._games[_key(new)] = new
+        if new is None:
+            del self._games[archive_id]
+        else:
+            self._games[archive_id] = new
         return True
 
     def mode(self, appid: int) -> Optional[int]:
@@ -191,16 +192,13 @@ class Settings:
         self._keeps_old_file = False
 
 
-def _key(notes: dict) -> tuple:
-    return notes["appid"], notes["library"]
-
-
 def known_notes(value) -> Optional[dict]:
     if not isinstance(value, dict):
         return None
     appid, name, library = map(value.get, ("appid", "name", "library"))
     if (
-        type(appid) is not int
+        not is_archive_id(value.get("id"))
+        or type(appid) is not int
         or not isinstance(name, str)
         or not isinstance(library, str)
         or not os.path.isabs(library)
@@ -214,6 +212,7 @@ def known_notes(value) -> Optional[dict]:
     ):
         depots = None
     return {
+        "id": value["id"],
         "appid": appid,
         "name": name,
         "library": library,

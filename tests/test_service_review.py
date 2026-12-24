@@ -176,41 +176,165 @@ def test_a_card_that_moved_beside_another_archive(two, card):  # noqa: F811
     assert all(notes["depots"] == [[481, 1]] for notes in remembered(two))
 
 
-def test_notes_are_not_guessed(deck, card):  # noqa: F811
-    """Two archives without notes, and one card that is away: whose are they?"""
-    deck.do("compress", GAME, "fast")
-    settings = deck.settings.read_text()
-    for name in ("one", "two"):
-        shutil.copytree(card, deck.folder / name)
-    shutil.rmtree(card)
-    deck.steam.add_libraries(deck.folder / "one", deck.folder / "two")
-    for name in ("one", "two"):
-        deck.steam.add_game(GAME, library=deck.folder / name, depots=[(481, 2)])
-    deck.start()
-    assert not deck.entry()["updated"]
-    before = json.loads(settings)["games"][0]
-    assert before in remembered(deck)
-
-
-def test_notes_stay_with_a_drive_that_cannot_be_read(
-    deck, card, monkeypatch  # noqa: F811
-):
-    """Its archive is still there, so the notes are not about another one."""
+def test_a_card_that_was_copied(deck, card):  # noqa: F811
+    """Both are the same archive, so what is known is true for both."""
     deck.do("compress", GAME, "fast")
     copy = deck.folder / "copy"
     shutil.copytree(card, copy)
     deck.steam.add_libraries(card, copy)
-    real = library_module.scan_library
+    for library in (card, copy):
+        deck.steam.add_game(GAME, library=library, depots=[(481, 2)])
+    assert deck.entry()["updated"]
+    written = deck.settings.stat().st_mtime_ns
+    assert deck.entry()["updated"]
+    assert deck.settings.stat().st_mtime_ns == written
+    assert deck.service.delete_archive(GAME)["ok"]
+    assert deck.entry()["updated"] and len(remembered(deck)) == 1
+    assert deck.do("decompress", GAME, True)["ok"]
+    assert remembered(deck) == []
 
-    def scan(library):
-        if Path(library) == card:
-            raise DriveError("bad")
-        return real(library)
 
-    monkeypatch.setattr(library_module, "scan_library", scan)
-    before = remembered(deck)
-    assert deck.entry()["library"] == str(copy)
-    assert before[0] in remembered(deck)
+def test_a_conflict_moves_with_its_card_but_not_to_a_copy(deck, card):  # noqa: F811
+    deck.do("compress", GAME, "fast")
+    (deck.paths[GAME][2] / "a.pak").write_bytes(b"newer")
+    assert not deck.do("decompress", GAME)["ok"]
+    copy = deck.folder / "copy"
+    shutil.copytree(card, copy)
+    deck.steam.add_libraries(copy, card)
+    entry = deck.entry()
+    assert entry["library"] == str(copy) and entry["problem"] is None
+    assert not entry["can_delete"]
+    shutil.rmtree(copy)
+    moved = card.with_name("moved")
+    card.rename(moved)
+    deck.steam.add_libraries(moved)
+    entry = deck.entry()
+    assert entry["library"] == str(moved) and entry["problem"] == "conflict"
+
+
+def forget_all_but(deck, library):  # noqa: F811
+    """As if the settings had lost the notes about the other archives."""
+    assert deck.service.stop(PATIENCE)
+    settings = json.loads(deck.settings.read_text())
+    place = os.path.realpath(library)
+    settings["games"] = [each for each in settings["games"] if each["library"] == place]
+    assert len(settings["games"]) == 1
+    deck.settings.write_text(json.dumps(settings))
+    deck.start()
+    return settings["games"][0]
+
+
+@pytest.mark.parametrize("way", ["updated", "conflict", "damaged"])
+def test_an_archive_never_gets_the_notes_of_another(deck, card, way):  # noqa: F811
+    """They could allow to delete it."""
+    deck.do("compress", GAME, "fast")
+    if way == "conflict":
+        (deck.paths[GAME][2] / "a.pak").write_bytes(b"newer")
+        assert not deck.do("decompress", GAME)["ok"]
+    if way == "damaged":
+        flip(deck.store() / "00001.lz4")
+        assert not deck.do("decompress", GAME)["ok"]
+    away = card.with_name("away")
+    card.rename(away)
+    deck.install()
+    assert deck.do("compress", GAME, "fast")["ok"]
+    if way == "conflict":
+        (deck.paths[GAME][2] / "a.pak").write_bytes(b"newer")
+        shutil.copystat(
+            away / "steamapps/common/Fake Game/a.pak", deck.paths[GAME][2] / "a.pak"
+        )
+    if way == "damaged":
+        deck.counts.clear()
+        stop_at(deck, "unpack", 3)
+        deck.service.decompress(GAME)
+        wait_until(lambda: deck.service.stopped)
+        deck.start()
+    notes = forget_all_but(deck, card)
+    if way == "updated":
+        deck.describe(depots=[(481, 2)])
+    entry = deck.entry()
+    assert not entry["updated"] and entry["problem"] is None
+    assert not entry["can_delete"]
+    assert not deck.service.delete_archive(GAME)["ok"]
+    assert notes in remembered(deck) and len(remembered(deck)) == 2
+    uninstall(deck)
+    away.rename(card)
+    entry = deck.entry(among="games")
+    assert entry["library"] == str(card)
+    assert entry["problem"] == (None if way == "updated" else way)
+
+
+@pytest.mark.parametrize("has_archive", [False, True])
+def test_two_cards_in_turn_at_one_place(deck, card, has_archive):  # noqa: F811
+    deck.do("compress", GAME, "fast")
+    first = card.with_name("first")
+    card.rename(first)
+    (card / "steamapps").mkdir(parents=True)
+    deck.describe(depots=[(481, 1)])
+    deck.install(library=card)
+    if has_archive:
+        assert deck.do("compress", GAME, "fast")["ok"]
+    assert not deck.entry()["updated"]
+    assert len(remembered(deck)) == 1 + has_archive
+    second = card.with_name("second")
+    for _ in range(2):
+        card.rename(second)
+        first.rename(card)
+        deck.describe(depots=[(481, 2)])
+        assert deck.entry()["updated"] and deck.entry()["state"] == "compressed"
+        deck.describe()
+        assert not deck.entry()["updated"]
+        card.rename(first)
+        second.rename(card)
+        assert not deck.entry()["updated"]
+        assert deck.state() == ("compressed" if has_archive else "normal")
+    assert len(remembered(deck)) == 1 + has_archive
+
+
+def test_a_damaged_manifest_uses_no_notes(packed):  # noqa: F811
+    """Nobody can tell whose archive it is."""
+    before = remembered(packed)
+    path = packed.store() / "manifest.json"
+    text = path.read_text()
+    path.write_text("{")
+    packed.describe(depots=[(481, 2)])
+    entry = packed.entry()
+    assert entry["state"] == "damaged" and not entry["updated"]
+    assert remembered(packed) == before
+    path.write_text(text)
+    assert packed.entry()["updated"]
+
+
+def test_stopping_just_before_the_compression_leaves_no_notes(
+    ready, monkeypatch  # noqa: F811
+):
+    """There is no archive yet, and nobody would remove them again."""
+    after(
+        monkeypatch, "check_files", lambda: ready.service.set_running_games([OTHER])
+    )
+    ready.service.compress(GAME, "fast")
+    wait_until(
+        lambda: (job := ready.service.list_games()["job"]) and job["step"] == "compress"
+    )
+    ready.start()
+    ready.service.list_games()
+    assert not ready.settings.exists() or remembered(ready) == []
+
+
+def test_notes_that_were_made_for_nothing(ready, monkeypatch):  # noqa: F811
+    """Another worker was first, and its archive has another id."""
+    real = service_module.pack
+
+    def second(*args, **options):
+        real(*args, **{**options, "archive_id": "f" * 32})
+        return real(*args, **options)
+
+    monkeypatch.setattr(service_module, "pack", second)
+    end = ready.do("compress", GAME, "fast")
+    assert not end["ok"] and "already has" in end["message"]
+    assert "f" * 32 not in [notes["id"] for notes in remembered(ready)]
+    assert remembered(ready) == []
+    ready.assert_packed()
 
 
 def test_a_job_takes_the_notes_of_a_moved_card_along(deck, card):  # noqa: F811
@@ -323,6 +447,24 @@ def test_a_drive_that_cannot_be_read(packed, monkeypatch):  # noqa: F811
     assert entry["state"] == "unavailable"
     assert "can't be read" in entry["reason"] and "is not there" not in entry["reason"]
     assert packed.service.decompress(GAME)["message"] == entry["reason"]
+    before = remembered(packed)
+    assert not entry["can_forget"]
+    answer = packed.service.forget_game(GAME)
+    assert not answer["ok"] and "can't be read" in answer["message"]
+    assert remembered(packed) == before
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may read everything")
+def test_a_drive_that_refuses_the_first_look(deck, card):  # noqa: F811
+    deck.do("compress", GAME, "fast")
+    card.chmod(0)
+    try:
+        entry = deck.entry()
+        assert "can't be read" in entry["reason"] and not entry["can_forget"]
+        assert not deck.service.forget_game(GAME)["ok"]
+    finally:
+        card.chmod(0o755)
+    assert deck.state() == "compressed"
 
 
 def test_a_store_that_cannot_be_read(packed, monkeypatch):  # noqa: F811
@@ -390,8 +532,9 @@ def test_texts_only_name_buttons_that_work(tmp_path, state, flags, depot, proble
 
 
 def test_the_texts_of_every_state_that_is_away():
-    for text in (messages.away("G"), messages.unreadable("G"), messages.not_found("G")):
-        assert buttons_in(text) <= {"Forget"}
+    assert buttons_in(messages.unreadable("G")) == set()
+    for text in (messages.away("G"), messages.not_found("G")):
+        assert buttons_in(text) == {"Forget"}
 
 
 def test_a_conflict_in_an_interrupted_restore(packed):  # noqa: F811
@@ -541,35 +684,79 @@ def test_cancelling_a_job_that_steam_has_halted(ready, always_look):  # noqa: F8
 # Archives that are fine, but not for this game as it is now
 
 
-def test_the_install_folder_has_another_name(packed):  # noqa: F811
+def move_into(source, target):
+    """Move everything, as a file manager does it, into folders that exist."""
+    for path in sorted(source.rglob("*")):
+        if path.is_file():
+            place = target / path.relative_to(source)
+            assert not place.exists()
+            place.parent.mkdir(parents=True, exist_ok=True)
+            path.rename(place)
+    shutil.rmtree(source)
+
+
+@pytest.mark.parametrize("script_first", [False, True])
+@pytest.mark.parametrize("state", ["compressed", "compress", "restore"])
+def test_the_install_folder_has_another_name(
+    ready, state, script_first  # noqa: F811
+):
     """What Steam does when the makers of a game rename its folder."""
-    old = packed.paths[GAME][2]
+    if state == "compress":
+        stop_at(ready, "pack", 7)
+        ready.service.compress(GAME, "fast")
+    else:
+        assert ready.do("compress", GAME, "fast")["ok"]
+    if state == "restore":
+        stop_at(ready, "unpack", 3)
+        ready.service.decompress(GAME)
+    if state != "compressed":
+        wait_until(lambda: ready.service.stopped)
+        ready.start()
+        assert ready.entry()["unfinished"] == state
+    old = ready.paths[GAME][2]
     new = old.with_name("New Name")
+    there = {path for path in FILES if (old / path).exists()}
+    assert bool(there) == (state != "compressed") and there != set(FILES)
     old.rename(new)
-    packed.describe(installdir="New Name")
-    entry = packed.entry()
+    ready.describe(installdir="New Name")
+    entry = ready.entry()
+    reason = entry["reason"]
     assert entry["state"] == "blocked"
-    assert "damaged" not in entry["reason"]
-    assert "Fake Game" in entry["reason"] and "New Name" in entry["reason"]
+    assert "damaged" not in reason
     assert not any(entry[field] for field in FIELDS.values())
     for call in ("decompress", "compress", "resume", "undo", "delete_archive"):
         more = ("fast",) if call == "compress" else ()
-        answer = getattr(packed.service, call)(GAME, *more)
-        assert answer == {"ok": False, "message": entry["reason"]}
-    # What the text tells to do works.
+        answer = getattr(ready.service, call)(GAME, *more)
+        assert answer == {"ok": False, "message": reason}
+
+    # What the text tells to do works, in the order it tells.
     script = Path(entry["library"], "steamapps/.shrinkray/480/restore-kit/restore.sh")
-    assert ".shrinkray/480/restore-kit" in entry["reason"]
-    done = subprocess.run(
-        ["bash", script], stdin=subprocess.DEVNULL, capture_output=True, timeout=60
+
+    def start_script():
+        return subprocess.run(
+            ["bash", script], stdin=subprocess.DEVNULL, capture_output=True, timeout=60
+        )
+
+    steps = (
+        "from the folder New Name into",
+        "is named Fake Game",
+        "restore.sh",
+        "back into New Name",
     )
-    assert done.returncode == 0, done.stdout
-    for path, content in FILES.items():
-        assert (old / path).read_bytes() == content
-        (new / path).parent.mkdir(exist_ok=True)
-        (old / path).rename(new / path)
-    packed.paths[GAME] = ("Fake Game", packed.steam.root, new)
-    packed.assert_whole()
-    assert packed.state() == "normal"
+    places = [reason.index(step) for step in steps]
+    assert places == sorted(places)
+    assert "steamapps/.shrinkray/480/restore-kit" in reason
+    if script_first:  # somebody who did not read to the end
+        assert (start_script().returncode == 0) == (state == "compressed")
+        assert ready.state() == ("normal" if state == "compressed" else "blocked")
+    move_into(new, old)
+    if ready.store().exists():
+        done = start_script()
+        assert done.returncode == 0, done.stdout
+    move_into(old, new)
+    ready.paths[GAME] = ("Fake Game", ready.steam.root, new)
+    ready.assert_whole()
+    assert ready.state() == "normal"
 
 
 def test_a_folder_name_that_comes_back(packed):  # noqa: F811
@@ -621,6 +808,12 @@ def test_a_store_that_was_copied_from_another_game(packed):  # noqa: F811
     entry = packed.entry(OTHER)
     assert entry["state"] == "damaged" and entry["can_delete"]
     assert not packed.service.decompress(OTHER)["ok"]
+    # What is known is about the other game.
+    before = remembered(packed)
+    packed.describe(OTHER, depots=[(501, 2)])
+    assert not packed.entry(OTHER)["updated"]
+    assert packed.service.delete_archive(OTHER)["ok"]
+    assert remembered(packed) == before
 
 
 # What may be deleted
@@ -767,14 +960,14 @@ def test_damage_only_allows_a_deletion_after_a_restore(tmp_path):
 
 def test_notes_are_only_changed_by_who_knows_them(tmp_path):
     settings = Settings(tmp_path / "settings.json", logging.getLogger("test"))
-    here = notes_of(Game(GAME, "G", tmp_path / "a", tmp_path, 0, 0), [[481, 1]])
-    there = {**here, "library": str(tmp_path / "b"), "depots": None}
+    game = Game(GAME, "G", tmp_path / "a", tmp_path, 0, 0)
+    here = notes_of("a" * 32, game, [[481, 1]])
+    there = {**here, "id": "b" * 32, "depots": None}
     settings.replace(None, here)
     settings.replace(None, there)
     assert settings.games() == [here, there]
     settings.replace({**here, "depots": [[481, 9]]}, None)  # out of date
     settings.replace(None, {**here, "depots": None})
-    settings.replace(here, {**there, "depots": [[1, 1]]})  # there is one
     assert settings.games() == [here, there]
     settings.replace(here, None)
     assert settings.games() == [there]

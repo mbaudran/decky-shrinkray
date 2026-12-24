@@ -492,10 +492,12 @@ def _other_folder(error, name, task):
     return (
         f"Steam now keeps {name} in the folder {error.now}, but it was compressed in "
         f"the folder {error.before}. So ShrinkRay can't put its files back by itself. "
-        "Nothing is lost. In Desktop Mode, open the game's Steam library, and there "
-        f"the hidden folder steamapps/.shrinkray/{error.appid}/{RESTORE_KIT}. Start "
-        f"restore.sh. It brings the files back in {error.before}. Then move them "
-        f"into {error.now}. {VERIFY}"
+        "Nothing is lost. Do this in Desktop Mode, in this order. First, move "
+        f"everything from the folder {error.now} into one beside it that is named "
+        f"{error.before}. Second, open the hidden folder "
+        f"steamapps/.shrinkray/{error.appid}/{RESTORE_KIT} of the same Steam library, "
+        "and start restore.sh. Last, when it says that it is done, move everything "
+        f"back into {error.now}. {VERIFY}"
     )
 
 

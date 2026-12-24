@@ -9,6 +9,7 @@ import logging
 import os
 import shutil
 import time
+from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -74,6 +75,7 @@ class Found:
     game: Game
     state: Optional[State]
     remembered: Optional[dict] = None  # what the settings know of its archive
+    archive_id: Optional[str] = None  # None if there is none, or it can't be read
     trouble: Optional[BadStore] = None
     problem: Optional[dict] = None  # the remembered one, if it is still there
     shares_with: Optional[str] = None  # another game in the same install folder
@@ -114,6 +116,7 @@ class Away:
 
     notes: dict
     reason: str
+    can_forget: bool = True
 
 
 @dataclass(frozen=True)
@@ -122,7 +125,6 @@ class Survey:
     leftovers: list  # of Found
     away: dict  # app id -> Away, for those that are in neither of the two
     archives: list  # every Found with an archive, also one that games leaves out
-    gone: list  # notes about archives of installed games that are not there now
 
 
 def as_list(depots: Iterable) -> list:
@@ -130,27 +132,34 @@ def as_list(depots: Iterable) -> list:
 
 
 def look_at_store(game: Game) -> tuple:
-    """(the state of a game's store, or None; why ShrinkRay can't work with it)."""
+    """(state, trouble, archive id) of a game's store.
+
+    The state is None if ShrinkRay can't work with it, and trouble tells why. The
+    id is None if there is no archive, or if nobody can tell which one it is.
+    """
     store = Store(store_dir(game))
+    archive_id = None
     try:
         state = inspect(store.path)
         if state in WAY_BACK:
-            store.read_manifest_of(game)
-        return state, None
+            archive_id = store.read_manifest_of(game)["id"]
+        return state, None, archive_id
     except BadStore as error:
         trouble = error
     except (EngineError, OSError):
-        return State.UNAVAILABLE, None
+        return State.UNAVAILABLE, None, None
     # A newer version may write its journal in another way, too. And a restore
     # may have ended just now.
     try:
-        store.read_manifest()
+        manifest = store.read_manifest()
+        if manifest["appid"] == game.appid:
+            archive_id = manifest["id"]
     except NewerStore as error:
         trouble = error
     except (EngineError, OSError):
         if not os.path.lexists(store.path):
-            return State.NONE, None
-    return None, trouble
+            return State.NONE, None, None
+    return None, trouble, archive_id
 
 
 def state_of(game: Game) -> Optional[State]:
@@ -270,14 +279,14 @@ def survey(steam_root: Path, remembered: list, log: logging.Logger) -> Survey:
     every = []
     read, failed = set(), set()  # real paths of the libraries
     for library in libraries_of(steam_root, remembered, log):
+        place = os.path.realpath(library)
         try:
             every += _found_in(library, *_look_at(library), remembered)
-            read.add(os.path.realpath(library))
-        except LibraryMissing as error:
-            log.warning("the library %r is not there: %r", library, error)
+            read.add(place)
         except EngineError as error:
-            log.warning("the library %r can't be read: %r", library, error)
-            failed.add(os.path.realpath(library))
+            log.warning("the library %r was not read: %r", library, error)
+            if not isinstance(error, LibraryMissing):
+                failed.add(place)
 
     archives = _with_notes([each for each in every if each.has_archive], remembered)
     others = [each for each in every if not each.has_archive]
@@ -293,24 +302,32 @@ def survey(steam_root: Path, remembered: list, log: logging.Logger) -> Survey:
         if each.is_leftover
     ]
 
-    known = [each.remembered for each in archives]
-    places = {(each.game.appid, os.path.realpath(each.game.library)) for each in others}
-    lost = [notes for notes in remembered if notes not in known]
-    gone = [each for each in lost if (each["appid"], each["library"]) in places]
     shown = {*games, *(each.game.appid for each in leftovers)}
     away = {}
-    for notes in lost:
-        if notes["appid"] not in shown and notes not in gone:
-            place = os.path.realpath(notes["library"])
-            text = (
-                messages.not_found
-                if place in read
-                else messages.unreadable
-                if place in failed
-                else messages.away
-            )
-            away.setdefault(notes["appid"], Away(notes, text(notes["name"])))
-    return Survey(_with_shared_folders(games), leftovers, away, archives, gone)
+    for notes in remembered:
+        if notes["appid"] in shown:
+            continue
+        name, place = notes["name"], os.path.realpath(notes["library"])
+        if place in read:
+            found = Away(notes, messages.not_found(name))
+        elif place in failed or _refuses(place):
+            # Its archive is probably still there.
+            found = Away(notes, messages.unreadable(name), can_forget=False)
+        else:
+            found = Away(notes, messages.away(name))
+        away.setdefault(notes["appid"], found)
+    return Survey(_with_shared_folders(games), leftovers, away, archives)
+
+
+def _refuses(library: str) -> bool:
+    """Whether a library may be there, though it can't be looked at."""
+    try:
+        os.stat(os.path.join(library, "steamapps"))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return False
 
 
 def _found_in(
@@ -319,14 +336,14 @@ def _found_in(
     """What is in one library, without what the settings know of it."""
     every = []
     for game in scan.games:
-        state, trouble = State.NONE, None
+        state, trouble, archive_id = State.NONE, None, None
         if game.appid in stored:
-            state, trouble = look_at_store(game)
-        every.append(Found(game, state, trouble=trouble))
+            state, trouble, archive_id = look_at_store(game)
+        every.append(Found(game, state, archive_id=archive_id, trouble=trouble))
     for appid in set(stored) - {game.appid for game in scan.games}:
         game = _stored_game(library, appid, remembered)
-        state, trouble = look_at_store(game)
-        found = Found(game, state, trouble=trouble)
+        state, trouble, archive_id = look_at_store(game)
+        found = Found(game, state, archive_id=archive_id, trouble=trouble)
         if state is State.NONE:
             continue
         if appid not in scan.listed:
@@ -391,55 +408,32 @@ def read_game_patiently(game: Game) -> Optional[Game]:
 
 
 def _with_notes(archives: list, remembered: list) -> list:
-    """Give each archive the notes about it.
-
-    A card can be mounted in another place than before. So notes whose archive is
-    not where it was are about one that nothing is known of, if there is no doubt
-    which one that is.
-    """
-    left = list(remembered)
-    owned = []
+    """Give each archive the notes about it, wherever its drive is mounted."""
+    by_id = {notes["id"]: notes for notes in remembered}
+    count = Counter(found.archive_id for found in archives)
+    every = []
     for found in archives:
-        place = os.path.realpath(found.game.library)
-        own = [
-            notes
-            for notes in left
-            if notes["appid"] == found.game.appid
-            and os.path.realpath(notes["library"]) == place
-        ]
-        for notes in own:
-            left.remove(notes)
-        owned.append(own[0] if own else None)
-    for number, found in enumerate(archives):
-        appid = found.game.appid
-        if owned[number] is None:
-            alike = [
-                other
-                for other, notes in zip(archives, owned)
-                if notes is None and other.game.appid == appid
-            ]
-            homeless = [notes for notes in left if notes["appid"] == appid]
-            if len(alike) == len(homeless) == 1 and not _has_store(homeless[0]):
-                owned[number] = homeless[0]
-    return [
-        replace(found, remembered=notes, problem=_problem_now(found, notes))
-        for found, notes in zip(archives, owned)
-    ]
+        notes = by_id.get(found.archive_id)
+        if notes is not None:
+            # If a drive was copied, only one of the two had the problem.
+            is_the_one = count[found.archive_id] == 1 or is_at(notes, found.game)
+            problem = _problem_now(found, notes) if is_the_one else None
+            found = replace(found, remembered=notes, problem=problem)
+        every.append(found)
+    return every
 
 
-def _has_store(notes: dict) -> bool:
-    """Whether an archive is where it was, though its library can't be read."""
-    appid = str(notes["appid"])
-    return Path(notes["library"], "steamapps", ".shrinkray", appid).is_dir()
+def is_at(notes: dict, game: Game) -> bool:
+    return notes["library"] == os.path.realpath(game.library)
 
 
-def _problem_now(found: Found, notes: Optional[dict]) -> Optional[dict]:
+def _problem_now(found: Found, notes: dict) -> Optional[dict]:
     """The remembered problem, unless it was solved by hand since then.
 
     Files are in the way as long as one that was is still there, unchanged. If
     others came, only a job can tell what they are.
     """
-    problem = notes and notes["problem"]
+    problem = notes["problem"]
     if problem and problem["kind"] == "conflict":
         now = file_marks(found.game, problem["files"])
         if not any(
@@ -616,7 +610,7 @@ def away_entry(away: Away) -> dict:
         "can_resume": False,
         "can_undo": False,
         "can_delete": False,
-        "can_forget": True,
+        "can_forget": away.can_forget,
         "updated": False,
         "problem": None,
         "reason": away.reason,

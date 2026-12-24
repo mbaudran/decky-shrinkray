@@ -314,6 +314,7 @@ def test_two_requests_run_one_after_the_other(ready):
     ready.hook = lambda step, count: gate.wait(PATIENCE)
     assert ready.service.compress(GAME, "fast")["ok"]
     assert ready.service.compress(OTHER, "fast")["ok"]
+    wait_until(lambda: ready.service.list_games()["job"], "the first job")
     again = ready.service.compress(GAME, "fast")
     assert not again["ok"] and "working on" in again["message"]
     again = ready.service.compress(OTHER, "fast")
@@ -349,7 +350,7 @@ def test_a_running_game_pauses_the_job(ready, step):
     assert ready.service.compress(GAME, "fast")["ok"]
     wait_until(paused(ready, "game"), "the pause")
     assert ready.state() == "paused"
-    wait_until(lambda: ready.progress()[-1]["state"] == "paused")
+    wait_until(lambda: ready.progress() and ready.progress()[-1]["state"] == "paused")
     counts = dict(ready.counts)
     time.sleep(0.05)
     assert ready.counts == counts and counts[step] == 2
@@ -1242,7 +1243,11 @@ def test_a_game_that_was_restored_without_the_plugin(packed):
     game = find_games(packed.steam.root)[0]
     assert unpack(game, None, lambda done, total: None, lambda: False)
     assert packed.state() == "normal"
-    assert json.loads(packed.settings.read_text())["games"] == []
+    # It could be another card at this place, so its notes stay.
+    [old] = json.loads(packed.settings.read_text())["games"]
+    assert packed.do("compress", GAME, "fast")["ok"]
+    assert packed.do("decompress", GAME)["ok"]
+    assert json.loads(packed.settings.read_text())["games"] == [old]
 
 
 def test_no_steam_at_all(tmp_path, deck):
@@ -1265,9 +1270,11 @@ def test_no_steam_at_all(tmp_path, deck):
         "null",
         '{"games": 7, "update_modes": "x"}',
         '{"games": [7, {}], "update_modes": {"480": "x"}}',
-        '{"games": [{"appid": 480, "name": 7, "library": [], "depots": "x"}]}',
-        '{"games": [{"appid": 480, "name": "x", "library": "/x\\u0000"}]}',
-        '{"games": [{"appid": 480, "name": "x", "library": "/x", "depots": [[1]]}]}',
+        '{"games": [{"appid": 480, "name": "x", "library": "/x"}]}',
+        '{"games": [{"id": "ID", "appid": 480, "name": 7, "library": []}]}',
+        '{"games": [{"id": "ID", "appid": 480, "name": "x", "library": "/x\\u0000"}]}',
+        '{"games": [{"id": "ID", "appid": 480, "name": "x", "library": "/x", '
+        '"depots": [[1]]}]}',
         "\udcff",
     ],
 )
@@ -1276,6 +1283,7 @@ def test_damaged_settings_never_block_a_restore(packed, text):
     if text is None:
         packed.settings.unlink()
     else:
+        text = text.replace("ID", "a" * 32)
         packed.settings.write_text(text, errors="surrogateescape")
     packed.start()
     entry = packed.entry()
@@ -1603,18 +1611,28 @@ class Clock:
 
 def test_events_are_limited_and_the_last_one_arrives():
     clock = Clock()
-    events = events_module.Events(clock, logging.getLogger("test"), gap=0.05)
+    gap = 0.05
+    events = events_module.Events(clock, logging.getLogger("test"), gap=gap)
+    start = time.monotonic()
     events.start()
-    for number in range(2000):
-        events.progress({"done": number})
-        if number % 100 == 0:
-            time.sleep(0.005)
+    number = 0
+
+    def arrived():
+        return [data for _, name, data in clock.sent if name == "job_progress"]
+
+    def second_arrived():
+        nonlocal number
+        for _ in range(100):
+            number += 1
+            events.progress({"done": number})
+        return len(arrived()) >= 2
+
+    wait_until(second_arrived, "the second progress event")
     events.send("job_finished", {"ok": True})
-    wait_until(lambda: clock.sent and clock.sent[-1][1] == "job_finished")
-    times = [at for at, name, _ in clock.sent if name == "job_progress"]
-    assert 2 <= len(times) < 200
-    assert times[-1] - times[0] >= 0.05 * (len(times) - 1) * 0.9
-    assert clock.sent[-2][2] == {"done": 1999}
+    wait_until(lambda: clock.sent[-1][1] == "job_finished")
+    # However slow this computer is, each one had to wait for the one before.
+    assert len(arrived()) - 1 <= (time.monotonic() - start) / gap
+    assert arrived()[-1] == {"done": number}
     events.stop()
 
 
