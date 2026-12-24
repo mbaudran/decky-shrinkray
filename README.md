@@ -51,16 +51,18 @@ flowchart LR
 
 ## Will it touch my saves?
 
-The aim is never to. Most games save outside their own folder, and ShrinkRay won't go there. For games that save inside it, small or recently changed files will be left alone.
+The aim is never to. Most games save outside their own folder, and ShrinkRay won't go there.
 
-One gap is still open: a large save, written before the game's latest update, could be mistaken for a game file. We plan to close it before the first real release.
+Some games save inside it. So ShrinkRay will only compress a file if Steam's own list says that it belongs to the game, and its contents are exactly what Steam installed. Saves, settings, mods and changed files don't match, and stay where they are.
+
+This works in our tests on a computer. It still has to be tried on a real Deck with a game that saves in its own folder.
 
 ## Roadmap
 
 - [x] Design and build plan
 - [x] Test plugin
 - [ ] **Test on a real Steam Deck (in progress)**
-- [ ] Compression engine
+- [x] Compression engine (on the `engine` branch, tested on computers only)
 - [ ] Decky panel and Steam menu
 - [ ] Full test on internal storage and microSD
 - [ ] First pre-release

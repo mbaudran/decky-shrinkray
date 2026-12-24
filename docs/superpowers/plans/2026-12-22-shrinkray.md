@@ -67,7 +67,7 @@ These rules bind Tasks 4 to 6:
 | `py_modules/shrinkray_engine/recover.py` | State after interruption, undo, discarding an archive |
 | `py_modules/shrinkray_engine/estimate.py` | Sampling and estimates |
 | `py_modules/shrinkray_engine/kit.py`, `restore_cli.py` | The restore kit; the standalone restore it holds |
-| `service.py`, `main.py` | Library list, job queue; Decky wrapper |
+| `py_modules/shrinkray_service.py`, `shrinkray_messages.py`, `main.py` | Game list and job queue; what the user reads; Decky wrapper |
 | `src/index.tsx`, `src/api.ts`, `src/Panel.tsx`, `src/MethodModal.tsx` | UI |
 | `src/steam.ts`, `src/menuPatch.tsx` | Update setting, launch interception, menu entry |
 | `tests/` | pytest suite with a fake Steam library |
@@ -206,13 +206,39 @@ Decisions:
 
 ### Task 8: Backend service
 
-**Files:** Create `service.py`, `main.py`, `plugin.json`, `package.json`, `tests/test_service.py`.
+**Files:** Create `py_modules/shrinkray_service.py` (the queue and the game list), `py_modules/shrinkray_messages.py` (what the user reads), `main.py`, `plugin.json`, `package.json`, `tests/test_service.py`, `tests/test_main.py`. The service never imports `decky`: `main.py` hands it the folders, a logger and a function that sends events.
 
-**Produces**, callable from the frontend: `list_games()`, `get_estimates(appid)`, `compress(appid, method)`, `decompress(appid)`, `cancel()`, `resume(appid)`, `undo(appid)`, `delete_archive(appid)`, `set_game_running(running: bool)`, `get_saved_update_mode(appid)`, `save_update_mode(appid, mode)`. Events: `job_progress {appid, kind, done, total, seconds_left, state}`, `job_finished {appid, kind, ok, message}`, `library_changed`.
+**Produces**, callable from the frontend (every answer is `{ok: true, ...}` or `{ok: false, message}`, never an exception):
 
-- [ ] **Step 1: Failing tests:** two requests run one after the other; a running game pauses the job within about 1 MB of work, by blocking in `progress`, and it continues after; cancel undoes; jobs are refused with a reason when the manifest's `StateFlags` is not 4 (fully installed); an interrupted job is listed as paused at startup and does not start by itself; an absent library is listed as unavailable; `delete_archive` is refused while the game is still installed, except after a `Conflict` or `Damaged`, where it is offered as a separate choice that has to be confirmed (`discard_archive`); a game uninstalled in Steam is listed as a leftover; before compressing, the answer says how much free space a later restore will need. Do not promise that trying again will help when `Damaged` lists more than one chunk.
-- [ ] **Step 2:** Implement with one worker thread. `_unload` signals stop and returns within 2 seconds.
-- [ ] **Step 3:** Tests pass. Commit.
+| Call | What it does |
+|---|---|
+| `list_games()` | Every game with `appid`, `name`, `size`, `state`, `saved_bytes`, `method`, `can_compress`, `can_restore`, `reason`, `restore_needs`, `free`; leftovers; the current job and the queue |
+| `get_estimates(appid)`, `cancel_estimates()` | The estimates, `worth_it`, the free space now, what a restore will need, and how many depots had no list |
+| `compress(appid, method)`, `decompress(appid)`, `resume(appid)`, `undo(appid)` | Put a job in the queue |
+| `cancel(appid)` | Takes a job out of the queue, or stops it and turns it back |
+| `delete_archive(appid)` | For a leftover, a `Conflict`, a `Damaged` or an updated game. The interface confirms first |
+| `set_running_games(appids)` | Which games run now |
+| `get_update_mode(appid)`, `save_update_mode(appid, mode)`, `clear_update_mode(appid)` | The user's own update setting, kept until the game is restored |
+
+Events: `job_progress {appid, name, kind, step, done, total, seconds_left, state, paused_by}`, at most 4 per second; `job_finished {appid, name, kind, ok, message}`; `library_changed {}`.
+
+Game states: `normal`, `queued`, `working`, `paused`, `compressed`, `interrupted`, `leftover`, `damaged`, `unavailable`.
+
+Decisions:
+- **One worker thread, one job at a time.** A job is: check that it is allowed, `check_files`, `pack`; or `unpack`. `expected_ratio` comes from the last estimate for that game and method, with some room to spare.
+- **Pausing** blocks inside `progress`, for as long as a game runs or an estimate is being made. A job for the game that is running is refused.
+- **Cancelling** a compression restores the game, also when the check has only just begun; cancelling a restore compresses it again. A turn-back can't be cancelled, only paused.
+- **When Decky stops the plugin,** the job stops where it is and is not turned back. `_unload` returns within 2 seconds. At the next start it is listed as `interrupted`, and nothing starts by itself. Leftover trash is cleaned.
+- **Steam's state** is read again from the app manifest when a job starts, after the check, and about every 5 seconds during a job. Compressing needs `StateFlags` to be exactly 4. Restoring is only refused while Steam is working on the game: any of 0x100 (update running), 0x400 (started), 0x800 (uninstalling), 0x10000, 0x20000 (validating), 0x80000, 0x100000 (downloading), 0x200000 (staging), 0x400000 (committing). If that begins during a job, the job stops where it is, is listed as `interrupted`, and says why.
+- **An update of a compressed game.** The depots and manifest ids are remembered when compressing begins, in the plugin's settings and not in the archive. If they are different later, the archive holds an older version. The game is then not restored by itself: the user chooses between restoring, followed by Steam's "Verify integrity of game files", and deleting the archive and letting Steam verify. The answer explains both.
+- **A missing drive.** The settings keep the name and library of every compressed game, so a game on a card that is not there is listed as `unavailable`. Nothing is cleaned up for it. The settings are only a memory: what is on the drive always decides, and damaged or missing settings never block a restore.
+- **A game that shares its install folder** with another installed game is refused.
+- **Messages** are plain short English that says what happened, whether anything was lost, and what to do. Every `EngineError` has one. Do not promise that trying again helps when `Damaged` lists more than one chunk. Unexpected errors are logged with their traceback and shown as one general sentence.
+- Settings are written to a temporary file, flushed and renamed.
+
+- [ ] **Step 1: Failing tests,** on a made-up Steam folder with the real engine: two requests run one after the other; a running game pauses the job within about 1 MB of work and it goes on afterwards; cancelling at every step, from the queue to the last chunk; stopping the plugin during every step, then a new service lists the job as interrupted and can resume and undo it; every refusal with its reason; an update that begins during a job; a compressed game with other manifest ids; an uninstalled game becomes a leftover, and `delete_archive` is refused for a normal compressed game; a library that goes away and comes back; damaged settings; a shared install folder; every `EngineError` class has a message, checked by listing the subclasses; an unexpected error doesn't end the worker; events are limited and the last one always arrives.
+- [ ] **Step 2:** Implement.
+- [ ] **Step 3:** `tests/test_main.py` runs `main.py` with a stand-in `decky` module. Tests pass. Commit.
 
 ### Task 9: Interface and Steam integration
 
