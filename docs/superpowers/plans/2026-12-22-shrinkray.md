@@ -15,7 +15,7 @@
 - Name: `ShrinkRay` in the UI, `decky-shrinkray` for the repo and `package.json`. Licence: BSD-3-Clause, with the plugin template's original licence kept at the bottom of `LICENSE`.
 - `plugin.json`: `"api_version": 1`, `"flags": []`. Never `root`.
 - Engine code imports only the standard library and never `decky`.
-- Only compress regular files that are at least 1 MB (1,048,576 bytes) **and** whose modification time is not later than the manifest's `LastUpdated`. If `LastUpdated` is missing or 0, refuse. Leave symlinks, files with more than one hard link, and all folders untouched.
+- Only compress a regular file of at least 1 MB (1,048,576 bytes) that is in Steam's own list of the game's files, with the same size **and the same SHA-1**. Leave everything else untouched: files that are not listed or differ, files Steam marks as user settings, symlinks, files with more than one hard link, and all folders. (Until 2026-12-24 the rule was the modification time, which an old save of 1 MB or more could pass.)
 - Never delete an original until its compressed copy is flushed, decompressed, hash-checked and journaled.
 - Never overwrite an existing file on restore. Stop and ask.
 - Chunks are 512 MB of original data. Restores keep a 1 GB free-space margin, except when they turn back a compression that never finished: that has to work with the room the compression began with.
@@ -33,7 +33,7 @@
 
 ## Order and safety model (amended 2026-12-23)
 
-Tasks 2, 4, 5 and 6 do not depend on how Steam behaves, so they are built first. Task 3's file selection waits until we know whether Steam's own file list can be read. Until then, callers pass the list of files to `pack`.
+Tasks 2, 4, 5 and 6 do not depend on how Steam behaves, so they were built first. Steam's own file list can be read (settled 2026-12-24), so Task 3 chooses the files, and callers pass that choice to `pack`.
 
 These rules bind Tasks 4 to 6:
 
@@ -56,7 +56,7 @@ These rules bind Tasks 4 to 6:
 |---|---|
 | `probe/` | Throwaway test plugin. Deleted after Task 1's results are recorded. |
 | `py_modules/shrinkray_engine/methods.py` | Method table, tool lookup, compress/decompress streams |
-| `py_modules/shrinkray_engine/scan.py` | Steam manifest reading, choosing eligible files |
+| `py_modules/shrinkray_engine/scan.py`, `depot.py`, `vdf.py` | Finding games and choosing their files; Steam's file lists; Steam's text format |
 | `py_modules/shrinkray_engine/store.py` | Manifest and journal on disk |
 | `py_modules/shrinkray_engine/manifest.py`, `paths.py` | Manifest checks; the game's folder and paths |
 | `py_modules/shrinkray_engine/model.py` | `Game`, `FileEntry` and the shared errors |
@@ -100,16 +100,27 @@ These rules bind Tasks 4 to 6:
 
 ### Task 3: Scanning
 
-**On hold** until the file-list question above is answered.
+**Files:** Create `vdf.py`, `depot.py`, `scan.py`, `tests/test_depot.py`, `tests/test_scan.py`. Modify `model.py`, `pack.py`, `estimate.py`.
 
-**Files:** Create `scan.py`, `tests/test_scan.py`.
+**Produces:**
+- `find_libraries(steam_root: Path) -> list[Path]`; `find_games(library: Path) -> list[Game]`. `Game` gains `state_flags: int` and `depots: tuple[tuple[int, int], ...]` (depot id, manifest id), with defaults so that existing callers keep working.
+- `read_depot_list(path: Path) -> list[DepotFile]` in `depot.py`, with `DepotFile(path: str, size: int, sha1: str, flags: int)`, raising `DepotListUnreadable`.
+- `candidate_files(game: Game, steam_root: Path) -> Candidates`, with `files: list[FileEntry]` sorted by path and `missing_lists: list[int]`, the depots whose list isn't there or can't be read. It only looks at names and sizes, so it is fast and is what `estimate` gets.
+- `check_files(game, files, progress, should_stop) -> list[FileEntry] | None`: reads every candidate and returns those whose SHA-1 is the one Steam lists, `None` when stopped. Its result is what `pack` gets.
+- `FileEntry` gains what is needed to carry the expected SHA-1s and to notice a file that was touched after the check, with defaults.
 
-**Consumes:** `Game` and `FileEntry` from Task 4's `model.py`.
+Steam's list: `<steam_root>/depotcache/<depot id>_<manifest id>.manifest`, also looked for in the library's own `depotcache`. The ids are in `InstalledDepots` of the game's `appmanifest_<appid>.acf`. The file is a row of blocks, each a little-endian uint32 magic, a uint32 length and that many bytes: 0x71F617D0 payload, 0x1F4812BE metadata, 0x1B81B817 signature, and 0x32C415AB, which ends the file and has no length. The first two are protobuf. Payload: repeated field 1, a file, with 1 path (backslashes), 2 size, 3 flags, 4 SHA-1 of the lowercase path, 5 SHA-1 of the whole content, 6 its chunks. Metadata: 1 depot id, 2 manifest id, 4 whether the names are encrypted. Flags: 1 and 2 user settings, 64 folder, 512 symlink.
 
-**Produces:** `find_libraries(steam_root: Path) -> list[Path]`; `find_games(library: Path) -> list[Game]`; `eligible_files(game: Game) -> list[FileEntry]` sorted by path, raising `UnknownUpdateTime`.
+Decisions:
+- A file that doesn't match is left out, never an error. The rest of the game is still compressed.
+- A file is chosen if any installed depot lists it with that size and SHA-1, and no installed depot marks that path as user settings.
+- Paths are compared without regard to case, because Steam can put files of two depots in one folder with another spelling. If two files on the drive differ only by case, both are left out.
+- A list that is missing, encrypted, damaged, or of another depot or manifest than its name says counts as missing. Its files are left alone, and the caller can say so.
+- The SHA-1 is checked before `pack` begins, in a pass of its own. `pack` refuses a file that was touched since then, by size, mtime, ctime and inode. `estimate` adds the time of that pass.
+- Everything read from Steam's files is untrusted: sizes, paths and counts are checked, and nothing outside the game's folder is ever opened.
 
-- [ ] **Step 1: Failing tests:** manifest with quoted names and accents parses; Proton, Steam Linux Runtime and Steamworks Shared are excluded; an `installdir` that escapes `steamapps/common` is rejected; 1,048,575 bytes excluded and 1,048,576 included; mtime of `LastUpdated` included and one second later excluded; symlinks and hard links excluded; `LastUpdated` 0 raises; a library on exFAT or NTFS is refused with a clear message, because those keep file times too coarsely.
-- [ ] **Step 2:** Implement, with a small VDF reader for quoted key/value and nested blocks.
+- [ ] **Step 1: Failing tests:** `libraryfolders.vdf` and app manifests with quoted names and accents parse; Proton, Steam Linux Runtime and Steamworks Shared are excluded; an `installdir` that escapes `steamapps/common` is rejected; a made-up depot list with every field parses, and one cut off at any byte or with a wrong length, id or type is `DepotListUnreadable`, never another error; 1,048,575 bytes excluded and 1,048,576 included; an unlisted save of 5 MB, older than every game file, is left alone; a listed file that a save overwrote with the same size and mtime is left alone; user settings, symlinks and hard links are excluded; two depots, one of them without a list; the same path in two depots; another spelling of a folder; names outside UTF-8; stopping and pausing the check; a file touched between the check and `pack`; a library on exFAT or NTFS is refused with a clear message, because those keep file times too coarsely; a full round trip from Steam's files through `pack` and `unpack` leaves every byte as it was.
+- [ ] **Step 2:** Implement.
 - [ ] **Step 3:** Tests pass. Commit.
 
 ### Task 4: Compressing

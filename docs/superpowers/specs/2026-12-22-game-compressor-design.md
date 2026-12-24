@@ -102,13 +102,13 @@ Extra space needed at the peak is roughly one chunk, or the compressed size of t
 
 ## Protecting game progress
 
-Most saves live outside the game's folder (Proton prefix, home folder, Steam's `userdata`). The plugin never touches those places. Some games save inside their own folder, so there it only compresses files that are both **[call]**:
-- 1 MB or larger, and
-- not modified since Steam last installed or updated the game.
+Most saves live outside the game's folder (Proton prefix, home folder, Steam's `userdata`). The plugin never touches those places. Some games save inside their own folder, so there it only compresses a file that is 1 MB or larger and that Steam itself lists as part of the game, with exactly the same content (size and SHA-1).
 
-Everything else stays in place, uncompressed. This should keep in-folder saves, settings and most mods where they are. It also avoids Steam Cloud seeing a save as deleted and syncing that deletion. If the update time can't be read, compression is refused.
+Steam keeps such lists on the drive, though only one game's has been looked at so far. A save is not on it, and a listed file that a game or a mod has changed no longer matches. All of those stay in place, uncompressed. It also avoids Steam Cloud seeing a save as deleted and syncing that deletion. If Steam's list can't be read, the files it would name are left alone.
 
-A save that slips past both rules is still restored byte for byte, like any other file. Restoring never overwrites a file that already exists with different content; it stops and asks.
+(Amended 2026-12-24. The first version relied on modification times, which a large save from before the latest update could pass.)
+
+If anything slipped past this, it would still be restored byte for byte, like any other file. Restoring never overwrites a file that already exists with different content; it stops and asks.
 
 ## Working with Steam
 
