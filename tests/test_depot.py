@@ -178,6 +178,15 @@ def test_name_that_does_not_tell_the_ids(read, name):
         read(sample(), name)
 
 
+def test_most_files(read, monkeypatch):
+    assert depot_module.LARGEST == 64 << 20
+    assert depot_module.MOST_FILES == 1_000_000
+    monkeypatch.setattr(depot_module, "MOST_FILES", 3)
+    assert len(read(depot_list([listed("a")] * 3, DEPOT, MANIFEST))) == 3
+    with pytest.raises(DepotListUnreadable):
+        read(depot_list([listed("a")] * 4, DEPOT, MANIFEST))
+
+
 def test_list_that_cannot_be_read(tmp_path, read, monkeypatch):
     path = tmp_path / "481_1.manifest"
     with pytest.raises(DepotListUnreadable) as caught:

@@ -1,11 +1,14 @@
 """Finding games, and choosing the files that may be compressed."""
 
 import errno
+import gc
 import os
 import shutil
 import sys
 import threading
 import time
+import tracemalloc
+from contextlib import suppress
 from dataclasses import replace
 
 import pytest
@@ -21,6 +24,7 @@ from fake_steam import (
 from test_pack import MB, OLD, content, never, on_disk, quiet
 from test_unpack import assert_restored, attributes
 
+from shrinkray_engine import pack as pack_module
 from shrinkray_engine import scan as scan_module
 from shrinkray_engine.kit import kit_files
 from shrinkray_engine.methods import METHODS
@@ -48,7 +52,7 @@ from shrinkray_engine.scan import (
 )
 from shrinkray_engine.store import Store, store_dir
 from shrinkray_engine.unpack import unpack
-from shrinkray_engine.vdf import BadVdf, parse_vdf
+from shrinkray_engine.vdf import LARGEST, BadVdf, parse_vdf, read_vdf
 
 GAME_FILE = content(1, MB)
 SAVE = content(2, MB)
@@ -125,6 +129,41 @@ def test_damaged_vdf(text):
 
 def test_vdf_with_very_deep_folders():
     parse_vdf('"a" {' * 100_000 + "}" * 100_000)
+
+
+def peak_of(work):
+    """The most memory that some work takes, in bytes."""
+    tracemalloc.start()
+    try:
+        with suppress(BadVdf):
+            work()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("end", ['"}', ""], ids=["whole", "cut off"])
+@pytest.mark.parametrize("part", ["x", "\\\\", '\\"', "\\x", "x\\n", " ", "é"])
+def test_the_longest_text(tmp_path, part, end):
+    """Its memory and time grow with its length, and no faster."""
+    path = tmp_path / "long.vdf"
+    size = LARGEST - 100
+    text = part * (size // len(part.encode()))
+    path.write_text('"a" { "b" "' + text + end, "utf-8")
+    start = time.process_time()
+    with suppress(BadVdf):
+        read_vdf(path)
+    assert time.process_time() - start < 5
+    assert peak_of(lambda: read_vdf(path)) < 200 * MB
+
+
+def test_a_text_that_is_too_long(tmp_path):
+    path = tmp_path / "long.vdf"
+    path.write_bytes(b" " * LARGEST)
+    assert read_vdf(path) == {}
+    path.write_bytes(b" " * (LARGEST + 1))
+    with pytest.raises(BadVdf):
+        read_vdf(path)
 
 
 # Libraries
@@ -530,6 +569,34 @@ def test_drive_that_is_not_known(steam, install, tmp_path, monkeypatch):
     assert choose(game, steam) == ["a.pak"]
 
 
+@pytest.mark.parametrize("coarse", ["the game's folder", "the library"])
+def test_the_drive_that_counts_is_the_games(
+    steam, install, tmp_path, monkeypatch, coarse
+):
+    """steamapps, common or the game's folder can be on another drive."""
+    game = install({"a.pak": GAME_FILE}, [listed("a.pak", GAME_FILE)])
+    files = candidates(game, steam).files
+    other = os.makedev(77, 7)
+    real = os.stat
+
+    def stat(path, *args, **kwargs):
+        info = real(path, *args, **kwargs)
+        if path != game.install_dir:
+            return info
+        return os.stat_result([*info[:2], other, *info[3:]])
+
+    monkeypatch.setattr(os, "stat", stat)
+    if coarse == "the library":
+        mounted(tmp_path, monkeypatch, "exfat")
+        assert paths(candidates(game, steam).files) == ["a.pak"]
+        assert paths(check(game, files)) == ["a.pak"]
+        return
+    mounted(tmp_path, monkeypatch, "exfat", device="77:7")
+    for call in (lambda: candidates(game, steam), lambda: check(game, files)):
+        with pytest.raises(UnsupportedDrive, match="Fake Game"):
+            call()
+
+
 # The check
 
 
@@ -689,6 +756,45 @@ def test_drive_with_a_fault(several, monkeypatch):
     monkeypatch.setattr(scan_module.Originals, "read", read)
     with pytest.raises(DriveError):
         check(game, files)
+
+
+@pytest.mark.parametrize("end", ["error in progress", "error while reading", "stop"])
+def test_no_file_stays_open(several, monkeypatch, end):
+    """Not even while the caller holds the error: a card could not be ejected."""
+    game, files = several
+    opened = []
+
+    def noting(*args):
+        opened.append(open(*args))
+        return opened[-1]
+
+    monkeypatch.setattr(pack_module, "open", noting, raising=False)
+    real = scan_module.Originals.read
+
+    def read(self, piece):
+        for block in real(self, piece):
+            yield block
+            if end == "error while reading" and piece.file["path"] == "1.pak":
+                raise OSError(errno.EIO, "fault")
+
+    monkeypatch.setattr(scan_module.Originals, "read", read)
+
+    def progress(done, total):
+        if end == "error in progress":
+            raise RuntimeError("from the caller")
+
+    gc.disable()
+    try:
+        if end == "stop":
+            assert check(game, files, should_stop=lambda: len(opened) > 3) is None
+        else:
+            with pytest.raises((RuntimeError, DriveError)) as held:
+                check(game, files, progress)
+            assert held.value.__traceback__
+        assert len(opened) > 1
+        assert [file.name for file in opened if not file.closed] == []
+    finally:
+        gc.enable()
 
 
 def test_card_that_is_taken_out(several):

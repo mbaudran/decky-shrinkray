@@ -171,7 +171,7 @@ def candidate_files(game: Game, steam_root: Path) -> Candidates:
     Their content is not looked at: check_files has to do that before pack.
     """
     folder = install_folder(game)
-    _refuse_coarse_times(game)
+    _refuse_coarse_times(folder)
     listed, missing_lists = _listed_files(game, Path(steam_root))
     files = []
     for key, paths in _find(folder, listed).items():
@@ -261,16 +261,20 @@ def _candidate(folder: Path, path: str, listed: list[DepotFile]) -> Optional[Fil
     )
 
 
-def _refuse_coarse_times(game: Game) -> None:
-    """Raise UnsupportedDrive where a changed file could keep its time."""
-    kind = _file_system(Path(game.library))
+def _refuse_coarse_times(folder: Path) -> None:
+    """Raise UnsupportedDrive where a changed file could keep its time.
+
+    folder is the game's own. The library can be on another drive, if one of
+    the folders in between is a link or a mount.
+    """
+    kind = _file_system(folder)
     driver, _, detail = kind.partition(".")
     if driver == "fuseblk" or COARSE_TIMES & {driver, detail}:
         raise UnsupportedDrive(
-            f"the Steam library {game.library} is on a drive formatted as exFAT or "
-            f"NTFS, or something like them ({kind}). Such a drive doesn't record "
-            "exactly enough when a file was changed, so games on it can't be "
-            "compressed safely"
+            f"the game's folder {folder} is on a drive formatted as exFAT or NTFS, "
+            f"or something like them ({kind}). Such a drive doesn't record exactly "
+            "enough when a file was changed, so games on it can't be compressed "
+            "safely"
         )
 
 
@@ -312,7 +316,7 @@ def check_files(
     """
     with Store(store_dir(game)).lock():
         folder = install_folder(game)
-        _refuse_coarse_times(game)
+        _refuse_coarse_times(folder)
         try:
             checked = _check_all(folder, files, progress, StopCheck(should_stop))
         except Stopped:
@@ -338,27 +342,33 @@ def _check_all(folder: Path, files: list, progress: Progress, stop: StopCheck) -
         running.append((content, threads.submit(content.read_block)))
 
     stop.now()
-    with ThreadPoolExecutor(FILES_AT_ONCE) as threads:
-        while True:
-            while len(running) < FILES_AT_ONCE and (file := next(waiting, None)):
-                go_on(_Content(originals, file))
-            if not running:
-                return checked
-            content, block = running.popleft()
-            try:
-                count = block.result()
-            except (SourceChanged, UnsafePath, PermissionError):
-                count = content.left  # nothing more of this file
-            else:
+    try:
+        with ThreadPoolExecutor(FILES_AT_ONCE) as threads:
+            while True:
+                while len(running) < FILES_AT_ONCE and (file := next(waiting, None)):
+                    go_on(_Content(originals, file))
+                if not running:
+                    return checked
+                content, block = running.popleft()
+                try:
+                    count = block.result()
+                except (SourceChanged, UnsafePath, PermissionError):
+                    count = content.left  # nothing more of this file
+                else:
+                    if count:
+                        go_on(content)
+                    elif content.is_listed():
+                        checked[content.file] = content.entry()
                 if count:
-                    go_on(content)
-                elif content.is_listed():
-                    checked[content.file] = content.entry()
-            if count:
-                content.left -= count
-                done += count
-                progress(done, total)
-                stop.worked(count)
+                    content.left -= count
+                    done += count
+                    progress(done, total)
+                    stop.worked(count)
+    finally:
+        # The threads have ended. Python would close the files too, but not while
+        # someone holds the error, and an open file keeps a card from being ejected.
+        for content, _ in running:
+            content.close()
 
 
 class _Content:
@@ -383,6 +393,10 @@ class _Content:
             return 0
         self.sha1.update(block)
         return len(block)
+
+    def close(self) -> None:
+        with suppress(OSError):
+            self.blocks.close()
 
     def is_listed(self) -> bool:
         return self.sha1.hexdigest() in self.file.sha1s

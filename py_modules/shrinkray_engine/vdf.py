@@ -10,8 +10,10 @@
 import re
 from pathlib import Path
 
-LARGEST = 16 << 20  # Steam's own files are far smaller
-TOKEN = re.compile(r'\s*(?:"((?:[^"\\]|\\.)*)"|([{}]))', re.DOTALL)
+LARGEST = 1 << 20  # a library with 10,000 games has a list of some 250 KB
+# re needs much memory for each turn of a ( )*. So it only turns at a backslash,
+# not at every character.
+TOKEN = re.compile(r'\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|([{}]))', re.DOTALL)
 ESCAPED = re.compile(r"\\(.)", re.DOTALL)
 SPECIAL = {"n": "\n", "t": "\t"}
 

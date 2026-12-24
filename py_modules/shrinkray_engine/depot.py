@@ -33,7 +33,8 @@ USER_SETTINGS = 1 | 2
 FOLDER = 64
 SYMLINK = 512
 
-LARGEST = 256 << 20  # a game of 100 GB has a list of some 10 MB
+LARGEST = 64 << 20  # a game of 100 GB has a list of some 10 MB
+MOST_FILES = 1_000_000  # within that size, tiny records could be 13 million
 LIST_NAME = re.compile(r"([0-9]{1,10})_([0-9]{1,20})\.manifest")
 
 PAYLOAD = 0x71F617D0
@@ -83,10 +84,12 @@ def read_depot_list(path: Path) -> list[DepotFile]:
             raise _Damaged("it is the list of something else")
         if metadata.get(4):
             raise _Damaged("its paths are encrypted")
-        return [
-            _file(data, start, end)
-            for number, (start, end) in _fields(data, *blocks[PAYLOAD], PAYLOAD_FIELDS)
-        ]
+        files = []
+        for _, (start, end) in _fields(data, *blocks[PAYLOAD], PAYLOAD_FIELDS):
+            if len(files) == MOST_FILES:
+                raise _Damaged("it has too many files")
+            files.append(_file(data, start, end))
+        return files
     except (OSError, _Damaged, UnsafePath) as error:
         raise DepotListUnreadable(f"can't use Steam's list {path}: {error}") from error
 

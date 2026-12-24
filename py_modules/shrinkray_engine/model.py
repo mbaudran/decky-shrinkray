@@ -56,7 +56,7 @@ class InstallFolderMissing(EngineError):
 
 
 class UnsupportedDrive(EngineError):
-    """The library is on a drive whose file system is not safe to work with."""
+    """The game is on a drive whose file system is not safe to work with."""
 
 
 class DepotListUnreadable(EngineError):
