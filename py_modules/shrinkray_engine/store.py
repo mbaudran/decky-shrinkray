@@ -334,12 +334,31 @@ class Store:
 
     def remove(self) -> None:
         """Remove the whole store. It stops being one in a single step."""
-        trash = self.path.with_name(
-            f"{self.path.name}.trash-{secrets.token_hex(8)}"
-        )
+        trash = self._trash()
         os.rename(self.path, trash)
         fsync_folder(self.path.parent)
         shutil.rmtree(trash, ignore_errors=True)
+
+    def _trash(self) -> Path:
+        """A new name for a folder that only waits to be deleted."""
+        return self.path.with_name(f"{self.path.name}.trash-{secrets.token_hex(8)}")
+
+    @contextmanager
+    def nameless_file(self) -> Iterator[BinaryIO]:
+        """A file on the game's drive that is gone when it is closed.
+
+        It loses its name before it is used, so it also goes when the process
+        is killed. If that happens before, it is in the trash already. The store
+        itself need not exist, and is not made.
+        """
+        trash = self._trash()
+        os.mkdir(trash)
+        try:
+            file = open(trash / "test", "xb", buffering=0)
+        finally:
+            shutil.rmtree(trash, ignore_errors=True)
+        with file:
+            yield file
 
 
 def delete_trash(stores: Path, appid: Optional[str] = None) -> None:

@@ -85,37 +85,49 @@ def compress(
     Errors writing dest, such as a full drive, are raised as OSError. After
     any error an incomplete dest may be left behind.
     """
+    find_tool(method.tool, bin_dir)  # before dest is made or emptied
+    with open(dest, "wb") as out:
+        compress_into(method, pieces, out, bin_dir, on_wait)
+        out.flush()
+        os.fsync(out.fileno())
+        return out.tell()
+
+
+def compress_into(
+    method: Method,
+    pieces: Iterable[bytes],
+    out: BinaryIO,
+    bin_dir: Optional[Path],
+    on_wait: Callable[[], None] = lambda: None,
+    more_options: Iterable[str] = (),
+) -> None:
+    """compress into an open file, which is not flushed."""
     command = _command(
         method,
         bin_dir,
         f"-{method.level}",
         *COMPRESS_OPTIONS.get(method.tool, ()),
+        *more_options,
     )
-    with open(dest, "wb") as out:
-        with _running(method.tool, command, subprocess.PIPE) as (child, failure):
-            write_errors = []
-            writer = threading.Thread(
-                target=_save_output, args=(child, out, write_errors)
-            )
-            writer.start()
-            try:
-                all_taken = _feed(child.stdin, pieces, on_wait)
-                while writer.is_alive():
-                    writer.join(WAIT)
-                    if writer.is_alive():
-                        on_wait()
-            except BaseException:
-                child.kill()
-                raise
-            finally:
-                writer.join()
-            if write_errors:
-                raise write_errors[0]
-            if child.wait() != 0 or not all_taken:
-                raise failure()
-        out.flush()
-        os.fsync(out.fileno())
-        return out.tell()
+    with _running(method.tool, command, subprocess.PIPE) as (child, failure):
+        write_errors = []
+        writer = threading.Thread(target=_save_output, args=(child, out, write_errors))
+        writer.start()
+        try:
+            all_taken = _feed(child.stdin, pieces, on_wait)
+            while writer.is_alive():
+                writer.join(WAIT)
+                if writer.is_alive():
+                    on_wait()
+        except BaseException:
+            child.kill()
+            raise
+        finally:
+            writer.join()
+        if write_errors:
+            raise write_errors[0]
+        if child.wait() != 0 or not all_taken:
+            raise failure()
 
 
 def decompress(
@@ -126,18 +138,26 @@ def decompress(
     Nothing runs until the first block is asked for. ToolFailed can come
     after some blocks, so the data is only good if the iteration finishes.
     """
-    command = _command(
-        method, bin_dir, "-d", *DECOMPRESS_OPTIONS.get(method.tool, ())
-    )
+    find_tool(method.tool, bin_dir)
     with open(src, "rb") as source:
         if os.fstat(source.fileno()).st_size == 0:
             # lz4 takes this for valid empty data. No tool ever writes it.
             raise ToolFailed(f"{Path(src).name} is empty")
-        with _running(method.tool, command, source) as (child, failure):
-            while block := child.stdout.read(BLOCK):
-                yield block
-            if child.wait() != 0:
-                raise failure()
+        yield from decompress_from(method, source, bin_dir)
+
+
+def decompress_from(
+    method: Method, source: BinaryIO, bin_dir: Optional[Path]
+) -> Iterator[bytes]:
+    """decompress an open file, from where it is positioned."""
+    command = _command(
+        method, bin_dir, "-d", *DECOMPRESS_OPTIONS.get(method.tool, ())
+    )
+    with _running(method.tool, command, source) as (child, failure):
+        while block := child.stdout.read(BLOCK):
+            yield block
+        if child.wait() != 0:
+            raise failure()
 
 
 def _command(method: Method, bin_dir: Optional[Path], *options: str) -> list:

@@ -37,6 +37,7 @@ from test_unpack import (
 
 from shrinkray_engine import methods, recover
 from shrinkray_engine import pack as pack_module
+from shrinkray_engine.estimate import estimate
 from shrinkray_engine.methods import METHODS, compress, decompress
 from shrinkray_engine.model import (
     ChangeReason,
@@ -329,6 +330,7 @@ def failing_with(code):
 
 
 PUBLIC = {
+    "estimate": lambda game, listed: estimate(game, listed, None, quiet, never),
     "pack": lambda game, listed: run(game, listed),
     "continue_pack": lambda game, listed: pack_again(game),
     "unpack": lambda game, listed: restore(game),
@@ -342,7 +344,7 @@ PUBLIC = {
 def prepare(game, listed, name):
     if name in ("continue_pack", "resume"):
         run(game, listed, should_stop=stop_after(2))
-    elif name != "pack":
+    elif name not in ("pack", "estimate"):
         run(game, listed)
 
 

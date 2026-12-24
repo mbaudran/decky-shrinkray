@@ -95,14 +95,14 @@ def pack(
     continue_pack finishes it. It also does so after any error, once the cause
     is gone.
     """
-    _check_input(files, method, chunk_size)
+    check_input(files, method, chunk_size)
     find_tool(method.tool, bin_dir)
     folder = install_folder(game)
     store = Store(store_dir(game))
     with store.lock():
         _check_unused(store)
-        manifest = _plan(game, folder.name, files, method, chunk_size)
-        originals = _Originals(folder)
+        manifest = plan(game, folder.name, files, method, chunk_size)
+        originals = Originals(folder)
         for file in manifest["files"]:
             if originals.find(file) is None:
                 raise SourceChanged(file["path"], ChangeReason.MISSING)
@@ -139,7 +139,7 @@ def continue_locked_pack(
     return _Packer(store, game, bin_dir, progress, should_stop).run()
 
 
-def _check_input(files: list, method: Method, chunk_size: int) -> None:
+def check_input(files: list, method: Method, chunk_size: int) -> None:
     if not files:
         raise BadInput("there are no files to compress")
     if method.id not in METHODS:
@@ -176,7 +176,7 @@ def _check_unused(store: Store) -> None:
         raise BadStore("there are compressed files without a manifest")
 
 
-def _plan(
+def plan(
     game: Game,
     folder_name: str,
     files: list,
@@ -247,7 +247,7 @@ class _Packer:
         self.manifest = job.manifest
         self.folder = job.folder
         self.verified = job.verified
-        self.originals = _Originals(job.folder)
+        self.originals = Originals(job.folder)
         self.method = METHODS[job.manifest["method"]]
         self.chunks = chunk_pieces(job.manifest)
         self.total = sum(file["size"] for file in job.manifest["files"])
@@ -486,7 +486,7 @@ class _Packer:
         os.unlink(resolve_inside(self.folder, file["path"]))
 
 
-class _Originals:
+class Originals:
     """The game's files, and what this run knows of each of their pieces.
 
     Size and mtime alone can't show that a file is the one read before: both
@@ -512,8 +512,13 @@ class _Originals:
             raise SourceChanged(file["path"], ChangeReason.UPDATED)
         return identity(info)
 
-    def read(self, piece: Piece) -> Iterator[bytes]:
-        """Yield a piece's bytes. Only check_unchanged makes them trustworthy."""
+    def read(
+        self, piece: Piece, on_open: Callable[[int], None] = lambda fd: None
+    ) -> Iterator[bytes]:
+        """Yield a piece's bytes. Only check_unchanged makes them trustworthy.
+
+        on_open gets the file descriptor before anything is read.
+        """
         path = piece.file["path"]
         found = self.find(piece.file)
         if found is None:
@@ -526,6 +531,7 @@ class _Originals:
         with source:
             if identity(os.fstat(source.fileno())) != found:
                 raise SourceChanged(path, ChangeReason.UPDATED)
+            on_open(source.fileno())
             source.seek(piece.file_offset)
             while left:
                 block = source.read(min(left, BLOCK))

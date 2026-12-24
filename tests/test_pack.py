@@ -521,13 +521,13 @@ def test_big_file_given_back_is_hashed_one_chunk_at_a_time(
     if first_dropped:
         Store(store_dir(game)).append({"event": "dropped", "chunk": "00000.lz4"})
     offsets = []
-    real = pack_module._Originals.read
+    real = pack_module.Originals.read
 
     def noting(originals, piece):
         offsets.append(piece.file_offset)
         yield from real(originals, piece)
 
-    monkeypatch.setattr(pack_module._Originals, "read", noting)
+    monkeypatch.setattr(pack_module.Originals, "read", noting)
     for checks in (1, 2):
         offsets.clear()
         assert not resume(game, stop_after(checks)).completed
@@ -570,7 +570,7 @@ def test_a_piece_of_a_missing_file_never_matches(small, entries):
     game, _ = small
     run(game, entries(game, "a.pak"))
     pieces = chunk_pieces(Store(store_dir(game)).read_manifest())["00000.lz4"]
-    originals = pack_module._Originals(game.install_dir)
+    originals = pack_module.Originals(game.install_dir)
     with pytest.raises(SourceChanged, match="gone"):
         originals.check(pieces[0], "0" * 64, lambda count: None)
 
