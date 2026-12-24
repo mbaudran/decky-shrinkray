@@ -10,7 +10,7 @@ import pytest
 from shrinkray_engine import pack as pack_module
 from shrinkray_engine import store as store_module
 from shrinkray_engine.kit import kit_size
-from shrinkray_engine.manifest import chunk_pieces
+from shrinkray_engine.manifest import chunk_pieces, new_archive_id
 from shrinkray_engine.methods import METHODS, ToolMissing
 from shrinkray_engine.model import (
     AlreadyPacked,
@@ -28,6 +28,7 @@ from shrinkray_engine.model import (
 from shrinkray_engine.pack import PackResult, continue_pack, pack, room_to_begin
 from shrinkray_engine.paths import part_path
 from shrinkray_engine.store import JOURNAL, MANIFEST, RESTORE_KIT, Store, store_dir
+from shrinkray_engine.unpack import unpack
 
 MB = 1 << 20
 KB = 1 << 10
@@ -1003,3 +1004,31 @@ def test_the_room_to_begin_is_what_a_pack_asks_for(small, entries, monkeypatch, 
         run(game, files, expected_ratio=ratio)
     kit = caught.value.needed - room
     assert kit == room_for_kit(game)
+
+
+def test_every_archive_has_an_id_that_stays(small, entries):
+    """Also when its work is stopped, continued and turned back."""
+    game, _ = small
+    ids = set()
+    for _ in range(2):
+        assert not run(game, entries(game), should_stop=stop_after(3)).completed
+        archive_id = Store(store_dir(game)).read_manifest()["id"]
+        ids.add(archive_id)
+        assert resume(game).completed
+        assert not unpack(game, None, quiet, stop_after(3))
+        assert Store(store_dir(game)).read_manifest()["id"] == archive_id
+        assert resume(game).completed
+        assert Store(store_dir(game)).read_manifest()["id"] == archive_id
+        assert unpack(game, None, quiet, never)
+    assert len(ids) == 2
+
+
+def test_the_caller_can_choose_the_id(small, entries):
+    """So it can note it before there is an archive."""
+    game, _ = small
+    with pytest.raises(BadInput):
+        run(game, entries(game), archive_id="x")
+    assert not store_dir(game).exists()
+    archive_id = new_archive_id()
+    assert run(game, entries(game), archive_id=archive_id).completed
+    assert Store(store_dir(game)).read_manifest()["id"] == archive_id

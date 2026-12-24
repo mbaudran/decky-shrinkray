@@ -31,7 +31,14 @@ from typing import Callable, Iterator, Optional, Sequence
 
 from .control import Progress, ShouldStop, StopCheck, Stopped
 from .kit import install_restore_kit, kit_size
-from .manifest import VERSION, Piece, chunk_pieces, file_places
+from .manifest import (
+    VERSION,
+    Piece,
+    chunk_pieces,
+    file_places,
+    is_archive_id,
+    new_archive_id,
+)
 from .methods import BLOCK, METHODS, Method, compress, find_tool
 from .model import (
     AlreadyPacked,
@@ -87,6 +94,7 @@ def pack(
     should_stop: ShouldStop,
     chunk_size: int = CHUNK_SIZE,
     expected_ratio: float = 1.0,
+    archive_id: Optional[str] = None,
 ) -> PackResult:
     """Compress the given files of a game and delete them.
 
@@ -99,7 +107,14 @@ def pack(
     finished is thrown away and the job ends with completed=False, and
     continue_pack finishes it. It also does so after any error, once the cause
     is gone.
+
+    archive_id is one from new_archive_id, for a caller that has to know it
+    before there is an archive. Without it, pack makes one.
     """
+    if archive_id is None:
+        archive_id = new_archive_id()
+    elif not is_archive_id(archive_id):
+        raise BadInput(f"{archive_id!r} is no archive id")
     check_input(files, method, chunk_size)
     for file in files:
         if file.sha1s and file.inode is None:
@@ -110,6 +125,7 @@ def pack(
     with store.lock():
         _check_unused(store)
         manifest = plan(game, folder.name, files, method, chunk_size)
+        manifest["id"] = archive_id
         originals = Originals(folder, files)
         for file in manifest["files"]:
             if originals.find(file) is None:
@@ -202,7 +218,7 @@ def plan(
     method: Method,
     chunk_size: int,
 ) -> dict:
-    """Build the manifest, giving every byte its place in a chunk.
+    """Build the manifest, all but its id, giving every byte its place in a chunk.
 
     A file is only split if it is larger than a chunk, so that restoring a
     small file never needs two chunks.

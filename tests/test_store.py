@@ -64,6 +64,7 @@ def one_file(path="a.bin", size=10):
 def manifest_with(*files):
     return {
         "version": 1,
+        "id": "a" * 32,
         "appid": 480,
         "name": "Fake Game",
         "install_dir": "Fake Game",
@@ -166,6 +167,10 @@ def broken_manifests():
 
     return {
         "version": changed(lambda m: m.update(version=2)),
+        "no id": changed(lambda m: m.pop("id")),
+        "id that is no text": changed(lambda m: m.update(id=7)),
+        "short id": changed(lambda m: m.update(id="a" * 31)),
+        "id with a line end": changed(lambda m: m.update(id="a" * 32 + "\n")),
         "method": changed(lambda m: m.update(method="zip")),
         "no files": changed(lambda m: m.pop("files")),
         "same path twice": changed(lambda m: file(m).update(path="a")),

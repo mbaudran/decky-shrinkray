@@ -2,9 +2,13 @@
 
 A piece's offset is its place in the chunk. Its hash is not known yet when the
 manifest is written, so it is recorded in the chunk's verified event.
+
+The id is random and never changes. A card can be mounted anywhere, and a game can
+have an archive on more than one, so only the id tells which archive this is.
 """
 
 import re
+import secrets
 from typing import NamedTuple
 
 from .methods import METHODS
@@ -12,6 +16,7 @@ from .model import BadStore, NewerStore, UnsafePath
 from .paths import check_relative, is_plain_name
 
 VERSION = 1
+ARCHIVE_ID = re.compile(r"[0-9a-f]{32}")
 CHUNK_NAME = re.compile(r"[0-9]+\.(lz4|zst|xz)")
 
 
@@ -19,6 +24,14 @@ class Piece(NamedTuple):
     file: dict  # the file's record in the manifest
     file_offset: int  # where the piece starts in that file
     length: int
+
+
+def new_archive_id() -> str:
+    return secrets.token_hex(16)
+
+
+def is_archive_id(value) -> bool:
+    return isinstance(value, str) and ARCHIVE_ID.fullmatch(value) is not None
 
 
 def chunk_pieces(manifest: dict) -> dict:
@@ -55,7 +68,8 @@ def check_manifest(manifest: dict) -> None:
         if not is_plain_name(manifest["install_dir"]):
             raise UnsafePath(f"bad install folder {manifest['install_dir']!r}")
         sound = (
-            type(manifest["appid"]) is int
+            is_archive_id(manifest["id"])
+            and type(manifest["appid"]) is int
             and isinstance(manifest["name"], str)
             and manifest["method"] in METHODS
             and len(manifest["files"]) > 0

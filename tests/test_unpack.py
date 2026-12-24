@@ -941,6 +941,7 @@ def test_chunk_that_also_starts_a_later_file_is_kept(fake_game):
     store.write_manifest(
         {
             "version": 1,
+            "id": "a" * 32,
             "appid": game.appid,
             "name": game.name,
             "install_dir": game.install_dir.name,
