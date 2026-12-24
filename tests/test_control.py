@@ -6,7 +6,18 @@ import threading
 import time
 
 import pytest
-from test_pack import FAST, KB, MB, OLD, content, never, on_disk, quiet, recoverable
+from test_pack import (
+    FAST,
+    KB,
+    MB,
+    OLD,
+    WITHOUT_CHUNKS,
+    content,
+    never,
+    on_disk,
+    quiet,
+    recoverable,
+)
 from test_recover import resume, state, undo
 from test_unpack import (
     assert_restored,
@@ -68,7 +79,7 @@ def test_stop_while_a_chunk_is_written(big):
     assert watch.told[-1][0] < 5 * MB
     assert watch.told_since <= 2
     assert on_disk(game) == data
-    assert sorted(os.listdir(store_dir(game))) == ["journal.jsonl", "manifest.json"]
+    assert sorted(os.listdir(store_dir(game))) == WITHOUT_CHUNKS
     assert state(game) is State.PACKING
     assert undo(game)
     assert_restored(game, data, before)
@@ -80,7 +91,7 @@ def test_stop_while_a_new_chunk_is_checked(big):
     assert compress(watch.progress, watch.asked) == PackResult(False, 0, 0)
     assert 1 <= watch.told_since <= 2
     assert on_disk(game) == data
-    assert sorted(os.listdir(store_dir(game))) == ["journal.jsonl", "manifest.json"]
+    assert sorted(os.listdir(store_dir(game))) == WITHOUT_CHUNKS
     assert resume(game)
     assert recoverable(game) == data
 

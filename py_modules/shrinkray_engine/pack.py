@@ -1,7 +1,8 @@
 """Compressing: turn a game's files into chunks, then delete the files.
 
 The job is a loop over the manifest that can be killed and run again at any
-moment. For each chunk, in this order:
+moment. First of all it writes the restore kit (kit.py), so that nothing is ever
+deleted without one. For each chunk, in this order:
 
 1. write it under a temporary name and flush it
 2. journal "dropped" if an older version of it was trusted
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from .control import Progress, ShouldStop, StopCheck, Stopped
+from .kit import install_restore_kit, kit_size
 from .manifest import VERSION, Piece, chunk_pieces, file_places
 from .methods import BLOCK, METHODS, Method, compress, find_tool
 from .model import (
@@ -108,6 +110,7 @@ def pack(
                 raise SourceChanged(file["path"], ChangeReason.MISSING)
         largest = max(file.size for file in files)
         needed = max(chunk_size, math.ceil(expected_ratio * largest))
+        needed += kit_size(store, manifest, bin_dir)
         free = shutil.disk_usage(store.path.parent).free
         if free < needed:
             raise NoSpace(needed, free)
@@ -260,6 +263,7 @@ class _Packer:
     def run(self) -> PackResult:
         self._check_start()
         self.store.append({"event": "started", "job": "pack"})
+        install_restore_kit(self.store, self.bin_dir)
         try:
             for chunk in self.chunks:
                 self._pack_chunk(chunk)

@@ -8,6 +8,7 @@ import pytest
 
 from shrinkray_engine import pack as pack_module
 from shrinkray_engine import store as store_module
+from shrinkray_engine.kit import kit_size
 from shrinkray_engine.manifest import chunk_pieces
 from shrinkray_engine.methods import METHODS, ToolMissing
 from shrinkray_engine.model import (
@@ -25,12 +26,13 @@ from shrinkray_engine.model import (
 )
 from shrinkray_engine.pack import PackResult, continue_pack, pack
 from shrinkray_engine.paths import part_path
-from shrinkray_engine.store import Store, store_dir
+from shrinkray_engine.store import JOURNAL, MANIFEST, RESTORE_KIT, Store, store_dir
 
 MB = 1 << 20
 KB = 1 << 10
 OLD = 1_600_000_000
 FAST = METHODS["fast"]
+WITHOUT_CHUNKS = [JOURNAL, MANIFEST, RESTORE_KIT]  # a store with nothing in it yet
 
 
 def content(seed, size):
@@ -98,6 +100,12 @@ def recoverable(game):
         if path not in bad:
             assert found.setdefault(path, data) == data
     return found
+
+
+def room_for_kit(game, method=FAST):
+    """What pack asks for on top of the room for a chunk."""
+    manifest = {"name": game.name, "appid": game.appid, "method": method.id}
+    return kit_size(Store(store_dir(game)), manifest, None)
 
 
 def names(game):
@@ -261,7 +269,7 @@ def test_wrong_bytes_from_the_decompressor_delete_nothing(
     assert caught.value.chunk == "00000.lz4"
     assert on_disk(game) == data
     assert "verified" not in names(game)
-    assert sorted(os.listdir(store_dir(game))) == ["journal.jsonl", "manifest.json"]
+    assert sorted(os.listdir(store_dir(game))) == WITHOUT_CHUNKS
     assert resume(game).completed
     assert recoverable(game) == data
 
@@ -356,7 +364,7 @@ def test_file_changed_while_it_is_read(fake_game, entries, change):
 
     assert len(calls) == 3
     assert verified_chunks(game) == []
-    assert sorted(os.listdir(store_dir(game))) == ["journal.jsonl", "manifest.json"]
+    assert sorted(os.listdir(store_dir(game))) == WITHOUT_CHUNKS
     if change == "changed and put back":
         assert resume(game).completed
         assert recoverable(game) == {"a.pak": body}
@@ -658,7 +666,7 @@ def test_full_disk_while_compressing(small, entries, monkeypatch):
             run(game, entries(game))
 
     assert on_disk(game) == data
-    assert sorted(os.listdir(store_dir(game))) == ["journal.jsonl", "manifest.json"]
+    assert sorted(os.listdir(store_dir(game))) == WITHOUT_CHUNKS
     assert resume(game).completed
     assert recoverable(game) == data
 
@@ -703,8 +711,9 @@ def test_free_space_is_checked_first(
     small, entries, monkeypatch, free, ratio, enough
 ):
     game, data = small
+    free += room_for_kit(game)
     monkeypatch.setattr(
-        pack_module.shutil, "disk_usage", lambda path: Usage(MB, MB - free, free)
+        pack_module.shutil, "disk_usage", lambda path: Usage(MB, 0, free)
     )
     if enough:
         assert run(game, entries(game), expected_ratio=ratio).completed

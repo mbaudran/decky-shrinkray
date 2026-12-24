@@ -17,6 +17,7 @@ from test_pack import (
     on_disk,
     quiet,
     rewrite,
+    room_for_kit,
     run,
     stop_after,
 )
@@ -219,9 +220,10 @@ def test_no_space_tells_how_much_if_it_is_known(  # noqa: F811
     )
     with pytest.raises(NoSpace) as caught:
         run(game, listed, expected_ratio=0.50001)
-    assert caught.value.needed == 76802  # rounded up
+    needed = 76802 + room_for_kit(game)  # the ratio's part is rounded up
+    assert caught.value.needed == needed
     assert caught.value.free == 9 * KB
-    assert "76802" in str(caught.value)
+    assert str(needed) in str(caught.value)
 
 
 def test_no_space_to_restore_tells_how_much(packed, monkeypatch):  # noqa: F811

@@ -108,18 +108,34 @@ def resume(
             result = continue_locked_pack(store, game, bin_dir, progress, should_stop)
             return result.completed
         if state is State.RESTORING:
-            if _only_store_is_left(store):
-                if on_kept is not None:
-                    for path in _kept_paths(store):
-                        on_kept(path)
-                store.remove()
-                return True
-            return unpack_locked(
+            return restore_locked(
                 store, game, bin_dir, progress, should_stop, on_kept
             )
         if state is State.NONE:
             _clean(store)
         return True
+
+
+def restore_locked(
+    store: Store,
+    game: Game,
+    bin_dir: Optional[Path],
+    progress: Progress,
+    should_stop: ShouldStop,
+    on_kept: Optional[OnKept] = None,
+) -> bool:
+    """Give a game its files back, whatever state its store is in.
+
+    For a caller that already holds the store's lock. Unlike undo and resume,
+    this never compresses. Returns like resume.
+    """
+    if _only_store_is_left(store):
+        if on_kept is not None:
+            for path in _kept_paths(store):
+                on_kept(path)
+        store.remove()
+        return True
+    return unpack_locked(store, game, bin_dir, progress, should_stop, on_kept)
 
 
 @only_engine_errors()

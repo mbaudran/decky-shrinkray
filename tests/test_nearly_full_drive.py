@@ -14,6 +14,7 @@ from test_pack import (
     never,
     on_disk,
     quiet,
+    room_for_kit,
     run,
 )
 from test_pack import small  # noqa: F401
@@ -33,7 +34,7 @@ from shrinkray_engine import recover
 from shrinkray_engine.model import NoSpace
 from shrinkray_engine.recover import State
 from shrinkray_engine.space import space_needed
-from shrinkray_engine.store import Store, store_dir
+from shrinkray_engine.store import RESTORE_KIT, Store, store_dir
 
 NOTES = 4 * KB  # for the manifest and the journal
 
@@ -47,8 +48,14 @@ class Drive:
         self.least = free
 
     def used(self):
-        files = [path.lstat() for path in self.library.rglob("*") if path.is_file()]
-        return sum(info.st_size for info in files if info.st_nlink == 1)
+        """Like kit_size, this counts whole blocks for the files of a kit."""
+        used = 0
+        for path in self.library.rglob("*"):
+            info = path.lstat()
+            if path.is_file() and info.st_nlink == 1:
+                in_kit = RESTORE_KIT in path.parts
+                used += -(-info.st_size // 4096) * 4096 if in_kit else info.st_size
+        return used
 
     def free(self):
         return self.size - self.used()
@@ -71,7 +78,7 @@ def drive_with(small, monkeypatch):  # noqa: F811
 
 
 def room_for_packing(small, entries, drive_with):  # noqa: F811
-    """The least that must be free for the compression of the small game."""
+    """The least the small game's compression needs, beside its restore kit."""
     game, _ = small
     drive = drive_with(MB)
     started_with = drive.free()
@@ -80,7 +87,7 @@ def room_for_packing(small, entries, drive_with):  # noqa: F811
     assert run(game, entries(game), progress=drive.watch).completed
     shutil.rmtree(game.library)
     copy.rename(game.library)
-    return started_with - drive.least
+    return started_with - drive.least - room_for_kit(game)
 
 
 @pytest.mark.parametrize("room", ["what pack asks for", "the least that will do"])
@@ -98,7 +105,7 @@ def test_stopped_compression_is_undone(
     else:
         free = max(room_for_packing(small, entries, drive_with), 64 * KB)
         assert free < largest * 0.7
-    drive = drive_with(free + NOTES)
+    drive = drive_with(free + NOTES + room_for_kit(game))
     result = run(
         game,
         entries(game),
@@ -127,7 +134,7 @@ def test_compression_killed_at_any_moment_is_undone(
     game, data = small
     before = attributes(game)
     listed = entries(game)
-    drive = drive_with(len(data[SPLIT]) + NOTES)
+    drive = drive_with(len(data[SPLIT]) + NOTES + room_for_kit(game))
     steamapps = game.library / "steamapps"
     shutil.copytree(steamapps, tmp_path / "start")
     moment = 0
@@ -224,7 +231,7 @@ def test_split_file_is_given_back_first_if_it_was_packed_last(
     }
     game = fake_game({path: (body, OLD) for path, body in data.items()})
     before = attributes(game)
-    drive = Drive(game.library, 64 * KB + NOTES)
+    drive = Drive(game.library, 64 * KB + NOTES + room_for_kit(game))
     monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(0, 0, drive.free()))
     # The ratio was estimated too low: the split file needs 75 KB by itself.
     result = run(

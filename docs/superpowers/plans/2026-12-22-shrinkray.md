@@ -184,6 +184,9 @@ Decisions:
 - It first says which game it will restore, and how much free space it needs and has, then shows progress. Ctrl+C stops it safely, and running it again continues.
 - Every `EngineError` ends in a plain sentence that says what to do next, without a traceback, and an exit status other than 0. Files that were kept are listed.
 - The kit is flushed before any original is deleted. A kill at any moment, also while an old kit is replaced, leaves the game restorable by the plugin.
+- The kit is written under a temporary name in the store and then renamed, so a kit with its real name is whole. `pack` asks for the kit's room on top of a chunk's.
+- It holds only the tool that the game's method needs. On a drive mounted `noexec`, that tool is copied to a temporary folder on the system's drive for as long as the restore takes.
+- Without a terminal, as after a double click, `restore.sh` opens itself in Konsole. In a terminal it waits for Enter before it starts. It refuses to run as root, which would own the restored files.
 - `README.txt` says in plain words what the folder is, not to delete it, and how to run the script from Desktop Mode.
 
 - [ ] **Step 1: Failing tests:** `restore.sh` restores a packed game byte for byte in an empty environment, with the repository's engine not importable, from a library that was moved to a path with spaces, quotes and accents; the same for a half compressed and a half restored game; a bundled tool is used when the system has none; a conflict, a damaged chunk, a full drive, a busy game and a missing `python3` each give their sentence; Ctrl+C then a second run finishes; `pack` killed at every step of writing the kit can be continued and undone; the kit is on the drive before the first original is deleted.

@@ -7,7 +7,8 @@ Compressing, restoring and recovery all work through this.
         journal.jsonl    what happened since, one flushed JSON line per event
         00000.zst ...    chunks
         restore-kit/     what restores the game without the plugin; no game data
-        <token>.tmp      unfinished files, removed when the next job starts
+        <token>.tmp      what is unfinished, such as a chunk or a restore kit;
+                         removed when the next job starts
     <library>/steamapps/.shrinkray/<appid>.lock
     <library>/steamapps/.shrinkray/<appid>.trash-<token>/
 
@@ -16,8 +17,7 @@ removing the store would let one worker hold the lock of a deleted file
 while a second one locks its replacement.
 
 The restore kit is written after "started" and before the first deletion, and
-again whenever a compression is continued. It may be there, whole or not, at any
-moment after that.
+again whenever a compression is continued. kit.py tells what is in it.
 """
 
 import errno
@@ -331,11 +331,15 @@ class Store:
         return self.path / f"{secrets.token_hex(8)}.tmp"
 
     def clean(self) -> None:
-        """Remove unfinished files and half-removed stores of this game."""
+        """Remove what is unfinished and half-removed stores of this game."""
         with suppress(FileNotFoundError):
             for name in os.listdir(self.path):
                 if TEMPORARY_NAME.fullmatch(name):
-                    os.unlink(self.path / name)
+                    path = self.path / name
+                    if stat.S_ISDIR(os.lstat(path).st_mode):
+                        shutil.rmtree(path)
+                    else:
+                        os.unlink(path)
         delete_trash(self.path.parent, self.path.name)
 
     def remove(self) -> None:

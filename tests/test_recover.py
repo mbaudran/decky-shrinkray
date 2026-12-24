@@ -775,27 +775,14 @@ def test_torn_line_is_as_if_it_was_never_written(  # noqa: F811
 
 
 def write_kit(store):
-    """Stands for the kit that is still to be built."""
+    """Some of a kit, as a user or a fault may leave it."""
     kit = store.path / RESTORE_KIT
     (kit / "engine").mkdir(parents=True, exist_ok=True)
     (kit / "restore.sh").write_text("#!/bin/sh\n")
     (kit / "engine" / "store.py").write_text("pass\n")
 
 
-@pytest.fixture
-def with_kit(monkeypatch):
-    """Have every compression write the kit once it has started."""
-    real = Store.append
-
-    def append(store, event):
-        real(store, event)
-        if event == {"event": "started", "job": "pack"}:
-            write_kit(store)
-
-    monkeypatch.setattr(Store, "append", append)
-
-
-def test_kit_goes_with_the_store(small, entries, with_kit):  # noqa: F811
+def test_kit_goes_with_the_store(small, entries):  # noqa: F811
     game, data = small
     before = attributes(game)
     assert not run(game, entries(game), should_stop=stop_after(2)).completed
@@ -879,7 +866,7 @@ def test_nothing_to_discard(small):  # noqa: F811
 
 @pytest.mark.parametrize("start", ["packed", "half packed", "half restored"])
 def test_discarding_leaves_only_the_games_own_files(  # noqa: F811
-    small, entries, with_kit, start
+    small, entries, start
 ):
     game, data = small
     run(game, entries(game), should_stop=stop_after(2 if "half" in start else 9))
@@ -1214,16 +1201,6 @@ def test_sigkill_while_compressing(quick_tools, tiny, entries, tmp_path):  # noq
     allowed = {State.NONE, State.PACKING, State.PACKED}
     moments = check_kills(game, data, before, job, tmp_path / "start", allowed)
     assert moments > 80
-
-
-def test_sigkill_with_a_restore_kit(  # noqa: F811
-    quick_tools, tiny, entries, tmp_path, with_kit
-):
-    """Before, while and after it is written."""
-    game, data, before = tiny
-    job = pack_tiny(game, entries)
-    allowed = {State.NONE, State.PACKING, State.PACKED}
-    check_kills(game, data, before, job, tmp_path / "start", allowed, step=2)
 
 
 def test_sigkill_while_restoring(quick_tools, tiny, entries, tmp_path):  # noqa: F811
