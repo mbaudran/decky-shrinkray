@@ -43,6 +43,8 @@ let failures = 0;
 let retry: ReturnType<typeof setTimeout> | undefined;
 /** Counts the events about jobs, to notice one that came while a list was on its way. */
 let jobEvents = 0;
+/** The game of a compression that had not touched it, up to the end of that job. */
+let untouched: number | null = null;
 /** App ids whose files were not all there the last time. */
 let remembered = new Set<number>();
 
@@ -94,11 +96,13 @@ export function startState(): () => void {
     listen("job_progress", (job) => {
       jobEvents++;
       const isNew = now.job?.appid !== job.appid;
+      noteJob(job);
       change({ job });
       if (isNew) rememberIncomplete();
     }),
     listen("job_finished", (end) => {
       jobEvents++;
+      noteJob(null);
       change({ job: null });
       tell(end.message);
       void reload();
@@ -144,6 +148,7 @@ async function read(): Promise<boolean> {
   // An event that came meanwhile is newer than the job in this answer, or as good.
   const job = jobEvents === eventsBefore ? answer.job ?? null : now.job;
   // Before anybody is told, so that what they ask next is right.
+  noteJob(job);
   now = { ...now, games, leftovers, queue, job, loaded: true, error: null };
   rememberIncomplete();
   change({});
@@ -176,15 +181,21 @@ export function stopsLaunch(appid: number): boolean {
   return entry !== undefined && (entry.state === "unavailable" || isIncomplete(entry));
 }
 
-/** Whether the job has not touched the game yet. It can wait for hours like that. */
-export const isUntouched = ({ kind, step }: Job) => kind === "compress" && (step === "prepare" || step === "check");
+/**
+ * A compression has not touched the game while it is prepared and checked. That can take hours. If it
+ * is cancelled then, its step is turn_back, and the game is still whole.
+ */
+function noteJob(job: Job | null): void {
+  if (job?.kind === "compress" && (job.step === "prepare" || job.step === "check")) untouched = job.appid;
+  else if (job?.appid !== untouched || job?.step !== "turn_back") untouched = null;
+}
 
 /**
  * Whether Steam should not download this game now, because ShrinkRay has some of its files.
  * A damaged game is repaired by a download, so that one is wanted.
  */
 export function lacksFiles(appid: number): boolean {
-  if (now.job?.appid === appid && isUntouched(now.job)) return false;
+  if (now.job?.appid === appid && untouched === appid) return false;
   const entry = findEntry(appid);
   return entry !== undefined && entry.state !== "damaged" && isIncomplete(entry);
 }

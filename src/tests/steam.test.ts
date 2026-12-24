@@ -663,6 +663,20 @@ test("while a compression is only being prepared, the game keeps its download", 
   expect(stopped).toEqual([1]);
 });
 
+test.each([
+  ["check", []],
+  ["compress", [["remove", 1]]],
+] as const)("a compression that is cancelled during %s", async (step, done) => {
+  backend.games = [entry(1, "working")];
+  backend.job = job(1, { step });
+  await start();
+  backend.job = job(1, { step: "turn_back" });
+  decky.emit("job_progress", backend.job);
+  steam.happen("downloads", true, wanted);
+  await settle();
+  expect(steam.done).toEqual(done);
+});
+
 test("when the compression begins, a download that is still there is looked at again", async () => {
   backend.games = [entry(1, "working")];
   backend.job = job(1, { step: "check" });

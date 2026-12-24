@@ -145,7 +145,8 @@ const brokenText = (appid: number, error: string) =>
   `ShrinkRay isn't working, so it can't tell whether this game is whole. ${error}\n\n` +
   "If the game is still compressed, some of its files are missing, and it may not run. You can get them back " +
   `without ShrinkRay: in Desktop Mode, open steamapps/.shrinkray/${appid}/restore-kit in the Steam library ` +
-  "that has the game, and start restore.sh. README.txt in that folder explains it.\n\n" +
+  "that has the game, and start restore.sh. The folder .shrinkray is hidden: Ctrl+H shows it. README.txt " +
+  "beside restore.sh explains the rest.\n\n" +
   "If the game is whole again, choose Start anyway.";
 
 /** This stays open while things change, so it always shows the game as it is now. */

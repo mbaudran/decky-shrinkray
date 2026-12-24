@@ -26,7 +26,7 @@ const RUNNING_DELAY_SECONDS = 3;
 const LAUNCH_SECONDS = 1800;
 /** When to look whether a download that was removed is gone. */
 const REMOVED_SECONDS = 5;
-/** Steam's id for this device. SteamGridDB's plugin takes any other for another device, too. */
+/** Steam's id for this device, as the test plugin saw it on a Deck. Items of any other are ignored. */
 const THIS_DEVICE = "0";
 const REMOVED_KEY = "shrinkray.removed-downloads";
 
