@@ -10,7 +10,7 @@
 ShrinkRay is a [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin in development for the Steam Deck. It compresses installed games you aren't playing, then restores them when you want to play, without downloading them again.
 
 > [!IMPORTANT]
-> **ShrinkRay isn't ready to install yet.** We're first testing how Steam reacts when a game's files are missing. The [test plugin](https://github.com/mbaudran/decky-shrinkray/releases/tag/probe-v0.1.1) is only for people helping with that, and it doesn't compress anything.
+> **ShrinkRay isn't ready for everyday use.** It works in our tests on computers, but it hasn't compressed a game on a real Steam Deck yet. If you want to help, use a game you can download again and follow the [test guide](https://github.com/mbaudran/decky-shrinkray/blob/engine/docs/test-guide.md).
 
 <p align="center"><img src="assets/concept.png" alt="Concept image of the method picker on a Steam Deck" width="100%"><br><sub>Concept image with a made-up game, not a screenshot.</sub></p>
 
@@ -62,8 +62,8 @@ This works in our tests on a computer. It still has to be tried on a real Deck w
 - [x] Design and build plan
 - [x] Test plugin
 - [ ] **Test on a real Steam Deck (in progress)**
-- [x] Compression engine (on the `engine` branch, tested on computers only)
-- [ ] Decky panel and Steam menu
+- [x] Compression engine (tested on computers only)
+- [x] Decky panel and Steam menu (tested on computers only)
 - [ ] Full test on internal storage and microSD
 - [ ] First pre-release
 
