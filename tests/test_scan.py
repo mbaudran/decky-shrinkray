@@ -29,6 +29,7 @@ from shrinkray_engine import scan as scan_module
 from shrinkray_engine.kit import kit_files
 from shrinkray_engine.methods import METHODS
 from shrinkray_engine.model import (
+    AppManifestUnreadable,
     BadInput,
     Busy,
     ChangeReason,
@@ -49,6 +50,8 @@ from shrinkray_engine.scan import (
     check_files,
     find_games,
     find_libraries,
+    read_game,
+    scan_library,
 )
 from shrinkray_engine.store import Store, store_dir
 from shrinkray_engine.unpack import unpack
@@ -302,6 +305,53 @@ def test_depots_that_make_no_sense(steam, install):
 def test_games_of_a_library_that_is_gone(tmp_path):
     with pytest.raises(LibraryMissing):
         find_games(tmp_path / "card")
+
+
+def test_an_app_manifest_that_is_half_written_is_not_missing(steam):
+    """Or a game would look uninstalled whenever Steam writes about it."""
+    steam.add_game(480)
+    steam.add_game(500, "Proton 9.0")
+    path = steam.root / "steamapps" / "appmanifest_480.acf"
+    text = path.read_text()
+    path.with_name("appmanifest_481.acf").write_text(text[:40])
+    path.with_name("appmanifest_482.acf").write_bytes(b"")
+    path.with_name("appmanifest_483.acf").write_text(text)  # another app's
+    found = scan_library(steam.root)
+    assert found.games == find_games(steam.root)
+    assert found.listed == {480, 481, 482, 483, 500}
+    assert found.unreadable == {481, 482, 483}
+
+
+def test_reading_one_game(steam):
+    steam.add_game(480, depots=[(481, 7)])
+    steam.add_game(500, "Proton 9.0")
+    assert read_game(steam.root, 480) == find_games(steam.root)[0]
+    assert read_game(steam.root, 500) is None
+    assert read_game(steam.root, 501) is None
+    path = steam.root / "steamapps" / "appmanifest_480.acf"
+    path.write_text(path.read_text()[:-3])
+    with pytest.raises(AppManifestUnreadable):
+        read_game(steam.root, 480)
+
+
+def test_reading_one_game_of_a_library_that_is_gone(tmp_path):
+    with pytest.raises(LibraryMissing):
+        read_game(tmp_path / "card", 480)
+
+
+def test_a_library_that_goes_away_while_it_is_read(steam, monkeypatch):
+    """Its games are not uninstalled then."""
+    steam.add_game(480)
+    list_folder = os.listdir
+
+    def pull_card(path):
+        names = list_folder(path)
+        (steam.root / "steamapps").rename(steam.root / "gone")
+        return names
+
+    monkeypatch.setattr(os, "listdir", pull_card)
+    with pytest.raises(LibraryMissing):
+        scan_library(steam.root)
 
 
 # Choosing

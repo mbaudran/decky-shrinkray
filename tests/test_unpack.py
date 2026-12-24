@@ -42,6 +42,7 @@ from shrinkray_engine.model import (
     Busy,
     Conflict,
     Damaged,
+    FileEntry,
     DriveError,
     InstallFolderMissing,
     LibraryMissing,
@@ -52,7 +53,7 @@ from shrinkray_engine.model import (
 )
 from shrinkray_engine.pack import continue_pack
 from shrinkray_engine.paths import PART_NAME, part_path
-from shrinkray_engine.space import space_needed
+from shrinkray_engine.space import expected_space, space_needed
 from shrinkray_engine.store import Store, store_dir
 from shrinkray_engine.unpack import unpack
 
@@ -1297,6 +1298,22 @@ def test_space_needed_for_a_whole_restore(packed):
     assert space_needed(Store(store_dir(game))) == (
         original - compressed + 512 * MB + GB
     )
+
+
+def test_the_space_to_expect_is_what_a_restore_then_needs(fake_game, entries):
+    game = fake_game({"a.pak": (content(1, MB), OLD), "b.pak": (b"\0" * MB, OLD)})
+    files = entries(game)
+    result = run(game, files, chunk_size=512 * MB)
+    ratio = result.compressed_bytes / result.original_bytes
+    needed = space_needed(Store(store_dir(game)))
+    assert abs(expected_space(game, files, ratio) - needed) <= 1
+    assert expected_space(game, [], 0.5) == 0
+
+
+def test_the_space_to_expect_for_a_file_larger_than_a_chunk(fake_game):
+    """All of its chunks have to stay until it is back."""
+    file = FileEntry("big.pak", 4 * GB, 0o644, 0)
+    assert expected_space(fake_game({}), [file], 0.5) == 2 * GB + 2 * GB + GB
 
 
 def test_space_needed_makes_room_for_a_file_larger_than_a_chunk(

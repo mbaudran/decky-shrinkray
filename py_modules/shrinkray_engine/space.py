@@ -11,11 +11,14 @@ continued keeps the one it began with:
   were made. So the room that was enough to get there is enough to go back.
 """
 
+import math
 import os
 from contextlib import suppress
 
 from .manifest import chunk_pieces
-from .pack import CHUNK_SIZE
+from .methods import METHODS
+from .model import Game
+from .pack import CHUNK_SIZE, plan
 from .paths import resolve_inside
 from .store import Store, only_engine_errors
 
@@ -46,6 +49,21 @@ def space_needed(store: Store) -> int:
     if turns_back_a_pack(store.events()):
         return space_to_turn_back(store, manifest, to_restore, lost)
     return space_for(manifest, to_restore, lost, verified)
+
+
+def expected_space(game: Game, files: list, ratio: float) -> int:
+    """What space_needed will tell once these files are compressed.
+
+    ratio is the compressed size divided by the original, as estimated.
+    """
+    if not files:
+        return 0
+    manifest = plan(game, "", files, METHODS["balanced"], CHUNK_SIZE)
+    verified = {
+        chunk: {"compressed_size": math.ceil(ratio * sum(p.length for p in pieces))}
+        for chunk, pieces in chunk_pieces(manifest).items()
+    }
+    return space_for(manifest, manifest["files"], [], verified)
 
 
 def turns_back_a_pack(events: list) -> bool:

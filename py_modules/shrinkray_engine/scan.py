@@ -29,6 +29,7 @@ from .control import Progress, ShouldStop, StopCheck, Stopped
 from .depot import FOLDER, SYMLINK, USER_SETTINGS, DepotFile, read_depot_list
 from .manifest import Piece
 from .model import (
+    AppManifestUnreadable,
     DepotListUnreadable,
     FileEntry,
     Game,
@@ -44,7 +45,7 @@ from .vdf import BadVdf, read_vdf
 
 MIN_SIZE = 1 << 20  # smaller files save little, and many saves are small
 
-APP_MANIFEST = re.compile(r"appmanifest_([0-9]+)\.acf")
+APP_MANIFEST = re.compile(r"appmanifest_([1-9][0-9]{0,19})\.acf")
 DIGITS = re.compile(r"[0-9]{1,20}")
 # Proton and the runtimes, which games need. Steam lists them like games.
 TOOL_NAME = re.compile(
@@ -86,47 +87,98 @@ def find_libraries(steam_root: Path) -> list[Path]:
     return list(libraries.values())
 
 
-@only_engine_errors()
+@dataclass(frozen=True)
+class LibraryScan:
+    games: list  # as find_games gives them
+    listed: frozenset  # every app id with an app manifest: these are not uninstalled
+    unreadable: frozenset  # those whose app manifest makes no sense right now
+
+
 def find_games(library: Path) -> list[Game]:
     """The games Steam has in a library, by app id. Proton and the like are not.
 
     One whose app manifest is damaged, or whose install folder is not plainly in
     steamapps/common, is left out.
     """
+    return scan_library(library).games
+
+
+@only_engine_errors()
+def scan_library(library: Path) -> LibraryScan:
+    """find_games, and what else is needed to tell if a game was uninstalled.
+
+    Steam writes app manifests at any time, so one can be unreadable for a
+    moment. Such a game is still listed.
+    """
     library = Path(library)
-    steamapps = library / "steamapps"
     try:
-        names = os.listdir(steamapps)
+        names = os.listdir(library / "steamapps")
     except (FileNotFoundError, NotADirectoryError) as error:
-        raise LibraryMissing(f"the Steam library {library} is not available") from error
+        raise _library_missing(library) from error
     games = []
+    listed = set()
+    unreadable = set()
     for match in filter(None, map(APP_MANIFEST.fullmatch, names)):
-        state = _read_block(steamapps / match[0], "appstate")
-        appid = _number(state.get("appid"))
-        name = state.get("name")
-        folder = state.get("installdir")
-        if (
-            not appid
-            or str(appid) != match[1]
-            or not isinstance(name, str)
-            or not is_plain_name(folder)
-            or TOOL_NAME.match(name)
-            or TOOL_FOLDER.match(folder)
-        ):
-            continue
-        games.append(
-            Game(
-                appid=appid,
-                name=name,
-                library=library,
-                install_dir=steamapps / "common" / folder,
-                last_updated=_number(state.get("lastupdated")),
-                size=_number(state.get("sizeondisk")),
-                state_flags=_number(state.get("stateflags")),
-                depots=_depots(state.get("installeddepots")),
-            )
-        )
-    return sorted(games, key=lambda game: game.appid)
+        appid = int(match[1])
+        listed.add(appid)
+        try:
+            game = _game(library, appid)
+        except AppManifestUnreadable:
+            unreadable.add(appid)
+        else:
+            if game is not None:
+                games.append(game)
+    if not os.path.isdir(library / "steamapps"):
+        raise _library_missing(library)
+    games.sort(key=lambda game: game.appid)
+    return LibraryScan(games, frozenset(listed), frozenset(unreadable))
+
+
+@only_engine_errors()
+def read_game(library: Path, appid: int) -> Optional[Game]:
+    """One game as Steam has it now, or None if Steam has no such game there.
+
+    Raises AppManifestUnreadable if that can't be told at the moment.
+    """
+    library = Path(library)
+    path = _app_manifest(library, appid)
+    is_listed = os.path.lexists(path)
+    if not os.path.isdir(library / "steamapps"):
+        raise _library_missing(library)
+    return _game(library, appid) if is_listed else None
+
+
+def _library_missing(library: Path) -> LibraryMissing:
+    return LibraryMissing(f"the Steam library {library} is not available")
+
+
+def _app_manifest(library: Path, appid: int) -> Path:
+    return library / "steamapps" / f"appmanifest_{appid}.acf"
+
+
+def _game(library: Path, appid: int) -> Optional[Game]:
+    """What an app manifest tells, or None for Proton and the like."""
+    state = _read_block(_app_manifest(library, appid), "appstate")
+    name = state.get("name")
+    folder = state.get("installdir")
+    if (
+        _number(state.get("appid")) != appid
+        or not isinstance(name, str)
+        or not is_plain_name(folder)
+    ):
+        raise AppManifestUnreadable(f"the app manifest of {appid} makes no sense")
+    if TOOL_NAME.match(name) or TOOL_FOLDER.match(folder):
+        return None
+    return Game(
+        appid=appid,
+        name=name,
+        library=library,
+        install_dir=library / "steamapps" / "common" / folder,
+        last_updated=_number(state.get("lastupdated")),
+        size=_number(state.get("sizeondisk")),
+        state_flags=_number(state.get("stateflags")),
+        depots=_depots(state.get("installeddepots")),
+    )
 
 
 def _read_block(path: Path, name: str) -> dict:

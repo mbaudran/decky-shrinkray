@@ -114,8 +114,7 @@ def pack(
         for file in manifest["files"]:
             if originals.find(file) is None:
                 raise SourceChanged(file["path"], ChangeReason.MISSING)
-        largest = max(file.size for file in files)
-        needed = max(chunk_size, math.ceil(expected_ratio * largest))
+        needed = room_to_begin(files, expected_ratio, chunk_size)
         needed += kit_size(store, manifest, bin_dir)
         free = shutil.disk_usage(store.path.parent).free
         if free < needed:
@@ -146,6 +145,17 @@ def continue_locked_pack(
 ) -> PackResult:
     """continue_pack for a caller that already holds the store's lock."""
     return _Packer(store, game, bin_dir, progress, should_stop).run()
+
+
+def room_to_begin(
+    files: list, expected_ratio: float = 1.0, chunk_size: int = CHUNK_SIZE
+) -> int:
+    """The free bytes that pack asks for, not counting the small restore kit.
+
+    With it, a caller can refuse before a long check_files instead of after it.
+    """
+    largest = max(file.size for file in files)
+    return max(chunk_size, math.ceil(expected_ratio * largest))
 
 
 def check_input(files: list, method: Method, chunk_size: int) -> None:

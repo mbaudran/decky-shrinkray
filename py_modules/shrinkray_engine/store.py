@@ -53,6 +53,7 @@ MANIFEST = "manifest.json"
 JOURNAL = "journal.jsonl"
 RESTORE_KIT = "restore-kit"
 TEMPORARY_NAME = re.compile(r"[0-9a-f]{16}\.tmp")
+STORE_NAME = re.compile(r"[1-9][0-9]*")
 TRASH_NAME = re.compile(r"([0-9]+)\.trash-[0-9a-f]{16}")
 
 
@@ -369,6 +370,19 @@ class Store:
             shutil.rmtree(trash, ignore_errors=True)
         with file:
             yield file
+
+
+@only_engine_errors()
+def stored_appids(library: Path) -> list[int]:
+    """The app ids that have a store in a library, whatever state it is in."""
+    steamapps = Path(library) / "steamapps"
+    try:
+        names = os.listdir(steamapps / ".shrinkray")
+    except FileNotFoundError:
+        names = []
+    if not steamapps.is_dir():
+        raise LibraryMissing(f"the Steam library {library} is not available")
+    return sorted(int(name) for name in names if STORE_NAME.fullmatch(name))
 
 
 def delete_trash(stores: Path, appid: Optional[str] = None) -> None:

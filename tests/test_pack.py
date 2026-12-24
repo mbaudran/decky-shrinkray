@@ -1,6 +1,7 @@
 import errno
 import os
 import random
+import shutil
 import sys
 from collections import namedtuple
 
@@ -24,7 +25,7 @@ from shrinkray_engine.model import (
     SourceChanged,
     UnsafePath,
 )
-from shrinkray_engine.pack import PackResult, continue_pack, pack
+from shrinkray_engine.pack import PackResult, continue_pack, pack, room_to_begin
 from shrinkray_engine.paths import part_path
 from shrinkray_engine.store import JOURNAL, MANIFEST, RESTORE_KIT, Store, store_dir
 
@@ -989,3 +990,16 @@ def test_killed_at_any_step_loses_nothing_and_can_finish(
             os.utime(game.install_dir / path, (OLD, OLD))
         moment += 1
     assert moment > 60
+
+
+@pytest.mark.parametrize("ratio", [1.0, 0.5, 0.01])
+def test_the_room_to_begin_is_what_a_pack_asks_for(small, entries, monkeypatch, ratio):
+    """A caller can refuse before a long check, not after it."""
+    game, _ = small
+    files = entries(game)
+    room = room_to_begin(files, ratio, 64 * KB)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(room, 0, room - 1))
+    with pytest.raises(NoSpace) as caught:
+        run(game, files, expected_ratio=ratio)
+    kit = caught.value.needed - room
+    assert kit == room_for_kit(game)

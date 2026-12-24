@@ -59,6 +59,10 @@ class UnsupportedDrive(EngineError):
     """The game is on a drive whose file system is not safe to work with."""
 
 
+class AppManifestUnreadable(EngineError):
+    """Steam's notes about a game are damaged, or are being written right now."""
+
+
 class DepotListUnreadable(EngineError):
     """Steam's list of a depot's files is missing, damaged or encrypted."""
 

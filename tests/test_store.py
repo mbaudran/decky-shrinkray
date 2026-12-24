@@ -29,7 +29,12 @@ from shrinkray_engine.paths import (
     part_path,
     resolve_inside,
 )
-from shrinkray_engine.store import Store, check_missing_files, store_dir
+from shrinkray_engine.store import (
+    Store,
+    check_missing_files,
+    store_dir,
+    stored_appids,
+)
 
 VERIFIED = {
     "event": "verified",
@@ -631,3 +636,20 @@ def test_open_job_flushes_what_a_killed_worker_left(fake_game, monkeypatch):
 
     needed = [store.path / "journal.jsonl", store.path, *list(store.path.parents)[:2]]
     assert {path.stat().st_ino for path in needed} <= set(synced)
+
+
+def test_the_stores_of_a_library(filled):
+    stores = filled.path.parent
+    appid = int(filled.path.name)
+    with filled.lock():
+        (stores / "77").mkdir()
+        (stores / f"78.trash-{'0' * 16}").mkdir()
+        (stores / "x").mkdir()
+        (stores / "079").mkdir()
+        assert stored_appids(stores.parent.parent) == sorted([77, appid])
+
+
+def test_the_stores_of_a_library_without_any_or_gone(fake_game, tmp_path):
+    assert stored_appids(fake_game({}).library) == []
+    with pytest.raises(model.LibraryMissing):
+        stored_appids(tmp_path / "card")
