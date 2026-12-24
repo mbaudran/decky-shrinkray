@@ -1,0 +1,11 @@
+{
+  "name": "ShrinkRay",
+  "author": "mbaudran",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["storage", "compression"],
+    "description": "Compress the games you aren't playing, and restore them without a new download.",
+    "image": ""
+  }
+}
