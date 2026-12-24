@@ -847,3 +847,11 @@ def test_room_for_the_kit_is_asked_for(small, entries, monkeypatch):  # noqa: F8
     assert run(game, entries(game)).completed
     files = [path for path in kit_of(game).rglob("*") if path.is_file()]
     assert sum(path.stat().st_size for path in files) <= room_for_kit(game)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "/a/b-c_1.sh", "/a b", "/it's", "/$HOME`x`", "/a\nb", "/é", '/"', "/a;b", "~"],
+)
+def test_quoted_is_the_same_as_shlex(text):
+    assert kit_module.quoted(text) == shlex.quote(text)

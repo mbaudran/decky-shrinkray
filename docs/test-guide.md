@@ -16,7 +16,7 @@ This is the first version that really compresses games. It was tested a lot on c
 
 1. Copy the zip to the Deck. Don't unzip it.
 2. In Gaming Mode, press **…**, open Decky (the plug), then the gear. Under **General**, turn on **Developer mode**.
-3. Under **Developer**, choose **Install Plugin from ZIP File** and pick the zip.
+3. Under **Developer**, find **Install Plugin from ZIP File**, press **Browse** and pick the zip. Decky warns about plugins from outside its store. That is normal here, so confirm it.
 
 ShrinkRay appears in Decky. If it doesn't, or the panel shows an error, stop here and send the log.
 
@@ -35,8 +35,8 @@ Take a photo of anything that looks wrong.
 | 7 | Choose **Decompress** | The bar moves, and a message says that the game is ready. Write down how long it took |
 | 8 | In Steam: the game's **Properties**, **Installed Files**, **Verify integrity of game files** | All files are fine, and nothing is downloaded |
 | 9 | Play | It starts, and your progress is there |
-| 10 | Compress it again, and choose **Cancel** halfway | The game comes back as it was |
-| 11 | Compress it again, and start **another** game meanwhile | The job pauses, and goes on after you close that game |
+| 10 | Compress it again with **Strong**, which is slower, and choose **Cancel** halfway | The game comes back as it was |
+| 11 | Compress it again with **Strong**, and start **another** game meanwhile | The job pauses, and goes on after you close that game. You can cancel it then |
 
 If all of that worked, and you feel like it:
 
@@ -47,12 +47,12 @@ If all of that worked, and you feel like it:
 ## Send back
 
 - What happened at each step, your two times, and the photos.
-- The log: in Desktop Mode, open `/home/deck/homebrew/logs/decky-shrinkray/` and send the newest file. It has the names of your games in it.
+- The log: in Desktop Mode, open `/home/deck/homebrew/logs/decky-shrinkray/` and send **all** files in it. They have the names of your games in them. Each restart makes a new file and only the last few are kept, so don't restart more often than the steps say.
 
 ## If something goes wrong
 
 - **A job stopped halfway:** open the panel and choose **Continue** or **Undo**.
-- **ShrinkRay doesn't open any more:** your files are still there. In Desktop Mode, open the file manager and press Ctrl+H to see hidden folders. Go to `/home/deck/.local/share/Steam/steamapps/.shrinkray/`, open the folder with the game's number, then `restore-kit`, and start `restore.sh`. `README.txt` beside it explains more.
+- **ShrinkRay doesn't open any more:** your files are still there. In Desktop Mode, open the file manager and press Ctrl+H to see hidden folders. Go to `/home/deck/.local/share/Steam/steamapps/.shrinkray/`, open the folder with the game's number, then `restore-kit`, and start `restore.sh`. `README.txt` beside it explains more. For a game on a microSD card, `steamapps/.shrinkray` is on the card.
 - **Don't delete the folder `.shrinkray`.** It holds the only copy of your compressed files.
 - **Don't uninstall ShrinkRay while a game is compressed.** Decompress it first.
-- **As a last resort,** delete the game in Steam and download it again.
+- **As a last resort,** uninstall the game in Steam, choose **Delete** for it in ShrinkRay, and then download it again. Saves inside the game's own folder are lost that way.

@@ -346,6 +346,17 @@ test("Balanced has the focus, and after a choice the chosen one", () => {
   expect(preferred("fast")).toEqual([expect.stringContaining("Fast")]);
 });
 
+test("the recommended method says so once, also with the names from the backend", () => {
+  const estimates = [{
+    method: "balanced", label: "Balanced (recommended)", saved_bytes: 1e9, compress_seconds: 60,
+    restore_seconds: 60, restore_needs: 1e9,
+  }];
+  const answer = { ok: true, estimates, worth_it: true, total: 2e9, free: 9e9, missing_lists: 0 } as const;
+  const html = renderToStaticMarkup(
+    <MethodScreen name="Game" method="balanced" choose={() => {}} answer={answer as any} buttons={[]} />);
+  expect(html.match(/\(recommended\)/g)).toHaveLength(1);
+});
+
 test("a button that is off does nothing but keeps the focus, and the new ones have a row of their own", () => {
   const run = vi.fn();
   const html = renderToStaticMarkup(

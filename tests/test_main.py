@@ -4,6 +4,8 @@ import asyncio
 import importlib.util
 import json
 import logging
+import subprocess
+import sys
 import threading
 import time
 import types
@@ -248,3 +250,14 @@ def test_the_service_does_not_know_decky():
     for path in (ROOT / "py_modules").glob("shrinkray_*.py"):
         text = path.read_text()
         assert "import decky" not in text
+
+
+def test_the_backend_does_without_what_deckys_python_lacks():
+    # Decky brings a Python of its own, which doesn't have all modules.
+    folder = Path(__file__).parent.parent / "py_modules"
+    code = (
+        "import sys; sys.modules['shlex'] = None; "
+        f"sys.path.insert(0, {str(folder)!r}); "
+        "import shrinkray_service, shrinkray_engine.kit"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

@@ -6,7 +6,7 @@ const MB = 1e6;
 
 export const RECOMMENDED = "balanced";
 
-/** Shown until the estimates are there, which bring the names along. */
+/** The names on the screens. The estimates bring names along, too, but the longer ones for restore.sh. */
 export const METHODS = [
   { method: "fast", label: "Fast" },
   { method: "balanced", label: "Balanced" },

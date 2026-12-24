@@ -201,7 +201,7 @@ export function startBackend(name: string): Entry[] {
       case "get_estimates": {
         await wait(1200);
         const total = games.find((each) => each.appid === appid)!.size * 0.97;
-        const rows = [["fast", "Fast", 0.24, 180], ["balanced", "Balanced", 0.36, 240], ["strong", "Strong", 0.4, 3600],
+        const rows = [["fast", "Fast", 0.24, 180], ["balanced", "Balanced (recommended)", 0.36, 240], ["strong", "Strong", 0.4, 3600],
           ["maximum", "Maximum", 0.42, 6600]] as const;
         return {
           ok: true, worth_it: true, total, free: 14.2 * GB, missing_lists: 0,

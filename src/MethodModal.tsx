@@ -80,7 +80,7 @@ export function MethodScreen({ name, method, choose, answer, buttons, closeModal
               style={{ display: "flex", alignItems: "center", gap: "12px", textAlign: "left" }}>
               {each.method === method ? <FaCheckCircle /> : <FaRegCircle />}
               <span style={{ flex: 1 }}>
-                {estimate?.label ?? each.label}{each.method === RECOMMENDED && " (recommended)"}
+                {each.label}{each.method === RECOMMENDED && " (recommended)"}
               </span>
               <span>
                 {estimate && found?.total !== 0

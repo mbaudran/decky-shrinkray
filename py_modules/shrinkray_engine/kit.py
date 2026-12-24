@@ -16,7 +16,7 @@ the other unfinished files.
 """
 
 import os
-import shlex
+import re
 import shutil
 import stat
 from pathlib import Path
@@ -218,9 +218,16 @@ def printable(text: str) -> str:
     return "".join(char if char.isprintable() else "?" for char in text)
 
 
+def quoted(text: str) -> str:
+    """The same as shlex.quote, a module that Decky's own Python doesn't have."""
+    if re.fullmatch(r"[a-zA-Z0-9_@%+=:,./-]+", text):
+        return text
+    return "'" + text.replace("'", "'\"'\"'") + "'"
+
+
 def _quoted_script(store: Store) -> str:
     """The full path of restore.sh, as it has to be typed in a shell."""
-    return shlex.quote(os.path.abspath(store.path / RESTORE_KIT / "restore.sh"))
+    return quoted(os.path.abspath(store.path / RESTORE_KIT / "restore.sh"))
 
 
 def _is_same(kit: Path, files: dict, script: str) -> bool:
