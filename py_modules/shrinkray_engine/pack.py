@@ -27,7 +27,7 @@ import shutil
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, Optional, Sequence
 
 from .control import Progress, ShouldStop, StopCheck, Stopped
 from .kit import install_restore_kit, kit_size
@@ -91,20 +91,26 @@ def pack(
     """Compress the given files of a game and delete them.
 
     The caller chooses the files; pack does not judge whether one could be a
-    save. progress and should_stop work as control.py tells; blocking inside
-    progress pauses the job. When should_stop returns true, the chunk that is
-    not finished is thrown away and the job ends with completed=False, and
+    save. Files that scan.py chose must have gone through its check_files. One
+    that was touched since then raises SourceChanged, and is kept.
+
+    progress and should_stop work as control.py tells; blocking inside progress
+    pauses the job. When should_stop returns true, the chunk that is not
+    finished is thrown away and the job ends with completed=False, and
     continue_pack finishes it. It also does so after any error, once the cause
     is gone.
     """
     check_input(files, method, chunk_size)
+    for file in files:
+        if file.sha1s and file.inode is None:
+            raise BadInput(f"the content of {file.path!r} has not been checked")
     find_tool(method.tool, bin_dir)
     folder = install_folder(game)
     store = Store(store_dir(game))
     with store.lock():
         _check_unused(store)
         manifest = plan(game, folder.name, files, method, chunk_size)
-        originals = Originals(folder)
+        originals = Originals(folder, files)
         for file in manifest["files"]:
             if originals.find(file) is None:
                 raise SourceChanged(file["path"], ChangeReason.MISSING)
@@ -115,7 +121,7 @@ def pack(
         if free < needed:
             raise NoSpace(needed, free)
         store.write_manifest(manifest)
-        return _Packer(store, game, bin_dir, progress, should_stop).run()
+        return _Packer(store, game, bin_dir, progress, should_stop, files).run()
 
 
 @only_engine_errors()
@@ -241,6 +247,7 @@ class _Packer:
         bin_dir: Optional[Path],
         progress: Progress,
         should_stop: ShouldStop,
+        files: Sequence[FileEntry] = (),
     ):
         job = store.open_job(game)
         self.store = store
@@ -250,7 +257,7 @@ class _Packer:
         self.manifest = job.manifest
         self.folder = job.folder
         self.verified = job.verified
-        self.originals = Originals(job.folder)
+        self.originals = Originals(job.folder, files)
         self.method = METHODS[job.manifest["method"]]
         self.chunks = chunk_pieces(job.manifest)
         self.total = sum(file["size"] for file in job.manifest["files"])
@@ -497,22 +504,33 @@ class Originals:
     can be set back. So for every piece read, this keeps the file's identity,
     which includes its inode and ctime. A piece read from another identity, or
     in an earlier run, is only accepted after hashing it again.
+
+    files are the entries the caller has of them. One whose content was checked
+    must still have the inode and ctime it had then. The manifest does not hold
+    these, because a restored file has others. So a later run can't compare them.
     """
 
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, files: Sequence[FileEntry] = ()):
         self.folder = folder
+        self.checked = {
+            file.path: (file.inode, file.ctime_ns)
+            for file in files
+            if file.inode is not None
+        }
         self.seen = {}  # (path, offset in the file) -> identity
 
     def find(self, file: dict) -> Optional[tuple]:
         """A file's identity, or None if it is not there.
 
-        Raises SourceChanged if it does not match the manifest.
+        Raises SourceChanged if it does not match the manifest, or was touched
+        after its content was checked.
         """
         try:
             info = os.lstat(resolve_inside(self.folder, file["path"]))
         except FileNotFoundError:
             return None
-        if not is_original(info, file):
+        now = (info.st_ino, info.st_ctime_ns)
+        if not is_original(info, file) or self.checked.get(file["path"], now) != now:
             raise SourceChanged(file["path"], ChangeReason.UPDATED)
         return identity(info)
 

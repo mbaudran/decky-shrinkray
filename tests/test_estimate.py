@@ -253,6 +253,21 @@ def test_starting_a_tool_counts_for_each_chunk():
     assert estimate_module._job_seconds([1] * 5, 5, 1, drive, speed, speed) == (10, 5)
 
 
+@pytest.mark.parametrize(("sha1", "read"), [(3, 1), (1, 3)])
+def test_compressing_begins_with_the_check(mixed, entries, monkeypatch, sha1, read):
+    """It reads the whole game once more, and hashes meanwhile."""
+    drive = Drive(read, 0, 0)
+    monkeypatch.setattr(estimate_module, "_sha1_seconds", lambda sample: sha1)
+    monkeypatch.setattr(
+        estimate_module._Estimator, "_measure_drive", lambda *args: drive
+    )
+    fast = ask(mixed, entries(mixed))[0]
+    ratio = 1 - fast.saved_bytes / mixed.size
+    job = mixed.size * read * (1 + ratio)  # reading the files, then the chunks
+    assert fast.compress_seconds == pytest.approx(3 * mixed.size + job, abs=60)
+    assert fast.restore_seconds == pytest.approx(mixed.size * read * ratio, abs=60)
+
+
 def test_every_restored_file_is_flushed_with_its_folder():
     speed = Speed(0, 0)
     drive = Drive(0, 0, flush=1)

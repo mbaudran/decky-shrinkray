@@ -14,6 +14,8 @@ class Game:
     install_dir: Path  # full path, directly inside steamapps/common
     last_updated: int  # seconds since 1970, from Steam's manifest
     size: int
+    state_flags: int = 0  # Steam's StateFlags; 4 is installed, with nothing to do
+    depots: tuple = ()  # (depot id, manifest id) of each installed part
 
 
 @dataclass(frozen=True)
@@ -22,12 +24,19 @@ class FileEntry:
 
     A path is relative to the install folder. Bytes that are not UTF-8 are
     kept the way os.fsdecode gives them.
+
+    sha1s holds what the content may be, according to Steam. inode and ctime_ns
+    are only known once the content was checked. They show whether the file was
+    touched since then, even if its size and mtime were set back.
     """
 
     path: str
     size: int
     mode: int
     mtime_ns: int
+    sha1s: tuple = ()
+    inode: Optional[int] = None
+    ctime_ns: Optional[int] = None
 
 
 class EngineError(Exception):
@@ -44,6 +53,14 @@ class LibraryMissing(EngineError):
 
 class InstallFolderMissing(EngineError):
     """The library is there, but the game's folder is not."""
+
+
+class UnsupportedDrive(EngineError):
+    """The library is on a drive whose file system is not safe to work with."""
+
+
+class DepotListUnreadable(EngineError):
+    """Steam's list of a depot's files is missing, damaged or encrypted."""
 
 
 class ToolMissing(EngineError):

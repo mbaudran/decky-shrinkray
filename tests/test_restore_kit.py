@@ -133,7 +133,11 @@ def moved(game, name=ODD_PLACE):
 def is_complete(kit):
     names = {str(p.relative_to(kit)) for p in kit.rglob("*") if p.is_file()}
     engine = Path(shrinkray_engine.__file__).parent
-    modules = {f"shrinkray_engine/{path.name}" for path in engine.glob("*.py")}
+    modules = {
+        f"shrinkray_engine/{path.name}"
+        for path in engine.glob("*.py")
+        if path.name not in kit_module.NOT_FOR_THE_KIT
+    }
     return names >= {"restore.sh", "README.txt", *modules}
 
 

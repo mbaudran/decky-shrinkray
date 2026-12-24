@@ -10,6 +10,9 @@ chunks, the time follows. For each chunk:
     restore     the slowest of: read the chunk, decompress
                 then write and flush the files
 
+Before all that, check_files in scan.py reads the whole game once, and hashes it
+meanwhile. The slowest of the two is added to the time to compress.
+
 Hashing is part of compressing and decompressing, as it is in the jobs. One
 thread reads, hashes and feeds the tool, and hardly anything fits in the pipe.
 So a fast tool has nothing to do while that thread reads, and the times add up.
@@ -116,9 +119,9 @@ def estimate(
 ) -> Optional[list[Estimate]]:
     """Estimate every method, in the order of METHODS, or None when stopped.
 
-    files is what pack would get. progress and should_stop work as control.py
-    tells; the bytes are those of the samples, each time they are worked on.
-    The sample is held in memory.
+    files is what candidate_files gives. progress and should_stop work as
+    control.py tells; the bytes are those of the samples, each time they are
+    worked on. The sample is held in memory.
     """
     if sample_bytes < 1 or slow_sample_bytes < 1:
         raise BadInput("a sample cannot be empty")
@@ -246,6 +249,7 @@ class _Estimator:
             for piece in file["pieces"]:
                 chunks[piece["chunk"]] = chunks.get(piece["chunk"], 0) + piece["length"]
         all_bytes = sum(chunks.values())
+        check = all_bytes * max(drive.read, _sha1_seconds(sample))
         tried = self._try_all(sample, slow_sample)
         estimates = []
         for method in METHODS.values():
@@ -257,7 +261,7 @@ class _Estimator:
                 Estimate(
                     method.id,
                     max(0, int(all_bytes * (1 - ratio))),
-                    math.ceil(compress) or 1,
+                    math.ceil(check + compress) or 1,
                     math.ceil(restore) or 1,
                 )
             )
@@ -578,6 +582,20 @@ def _skip_cache(fd: int, piece: Piece) -> None:
             os.posix_fadvise(fd, *where, os.POSIX_FADV_DONTNEED)
         elif hasattr(fcntl, "F_NOCACHE"):
             fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+
+
+def _sha1_seconds(sample: list) -> float:
+    """The seconds that one thread takes to hash a byte.
+
+    That takes so little time that anything else could get in between. So the
+    fastest of a few times counts.
+    """
+    seconds = []
+    for data in sample[:4]:
+        start = perf_counter()
+        hashlib.sha1(data, usedforsecurity=False)
+        seconds.append((perf_counter() - start) / len(data))
+    return min(seconds)
 
 
 def _guess_drive(read: float) -> _Drive:

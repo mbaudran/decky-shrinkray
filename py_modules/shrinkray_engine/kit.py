@@ -3,7 +3,8 @@
     <library>/steamapps/.shrinkray/<appid>/restore-kit/
         restore.sh           what the user starts
         README.txt           what this is, and how to start it
-        shrinkray_engine/    this engine; restore_cli.py is what restore.sh runs
+        shrinkray_engine/    this engine, without what finds games and chooses
+                             files; restore_cli.py is what restore.sh runs
         bin/                 the compression tool of this game, if it is bundled
 
 It is for a user whose plugin or Decky is gone. It only has to restore this one
@@ -26,6 +27,7 @@ from .paths import fsync_folder
 from .store import RESTORE_KIT, Store, only_engine_errors
 
 ENGINE = Path(__file__).parent
+NOT_FOR_THE_KIT = ("depot.py", "scan.py", "vdf.py")  # they only choose files
 BLOCK_ON_DRIVE = 4096  # what a file takes at least, on the usual file systems
 
 # Everything is in one { } block, which the shell reads whole before it runs any
@@ -195,7 +197,8 @@ def kit_files(store: Store, manifest: dict, bin_dir: Optional[Path]) -> dict:
         "README.txt": (readme.encode("utf-8", "surrogateescape"), 0o644),
     }
     for module in sorted(ENGINE.glob("*.py")):
-        files[f"{ENGINE.name}/{module.name}"] = (module.read_bytes(), 0o644)
+        if module.name not in NOT_FOR_THE_KIT:
+            files[f"{ENGINE.name}/{module.name}"] = (module.read_bytes(), 0o644)
     tool = METHODS[manifest["method"]].tool
     if bin_dir is not None and (Path(bin_dir) / tool).is_file():
         files[f"bin/{tool}"] = ((Path(bin_dir) / tool).read_bytes(), 0o755)
