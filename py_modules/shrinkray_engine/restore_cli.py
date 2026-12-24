@@ -325,9 +325,9 @@ def _user_agrees() -> bool:
     """Wait for Enter, if somebody is there to press it."""
     if not (os.isatty(0) and os.isatty(1)):
         return True
-    say("To start, press Enter. To leave everything as it is, press Ctrl+C.")
     signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
+        say("To start, press Enter. To leave everything as it is, press Ctrl+C.")
         return sys.stdin.readline() != ""
     except KeyboardInterrupt:
         return False
@@ -356,7 +356,7 @@ class StopRequest:
         say("\nStopping safely. This can take a moment.")
         while True:  # a signal that nobody waits for would get no answer
             signal.sigwait(STOP_SIGNALS)
-            say("\nStill stopping. Please wait, so that nothing has to be redone.")
+            say("\nStill stopping. Please wait.")
 
 
 @contextmanager
