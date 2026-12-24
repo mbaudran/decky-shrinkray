@@ -1,21 +1,24 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-import { modals } from "../../dev/standins/ui";
+import { drawn, modals } from "../../dev/standins/ui";
 import type { Entry } from "../api";
 import { actionsOf, GameDialog, restoreGame, showGame } from "../dialogs";
+import { buttonsOf, MethodScreen } from "../MethodModal";
+import { arrange, Dialog } from "../modal";
 import { Panel } from "../Panel";
-import { known, setStarting, startState } from "../state";
+import { known, setStarting, startState, stopsLaunch } from "../state";
 import { callsOf, decky, entry, fakeBackend, type FakeBackend, fakeStorage, job, settle } from "./helpers";
 
 let backend: FakeBackend;
+let storage: Map<string, string>;
 let end: () => void;
 
 beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(console, "log").mockImplementation(() => {});
   backend = fakeBackend();
-  fakeStorage();
+  storage = fakeStorage();
   modals.items = [];
   end = () => {};
 });
@@ -39,14 +42,9 @@ const buttons = (html: string) => [...html.matchAll(/<button[^>]*>(.*?)<\/button
 const top = () => renderToStaticMarkup(<>{modals.items.at(-1)?.element}</>);
 
 function press(text: string) {
-  const find = (node: any): any => {
-    if (!node || typeof node !== "object") return null;
-    if (Array.isArray(node)) return node.map(find).find(Boolean);
-    if (node.props?.onClick && node.props.children === text) return node;
-    // The children come first: ModalRoot has hooks, which can't be called like this.
-    return find(node.props?.children) ?? (typeof node.type === "function" ? find(node.type(node.props)) : null);
-  };
-  find(modals.items.at(-1)?.element).props.onClick();
+  drawn.clear();
+  top();
+  drawn.get(text)!();
 }
 
 test("only what is possible has a button", () => {
@@ -181,7 +179,8 @@ test("an updated game: both ways and Cancel, and nothing happens before a choice
     evenIfUpdated ? { ok: true } : { ok: false, message: "Steam updated it.", choice: "updated" };
   await restoreGame("decompress", known().games[0]);
   expect(top()).toMatch(/Steam updated it\./);
-  expect(buttons(top())).toEqual(["Decompress", "Delete", "Cancel"]);
+  // Cancel has the focus, so that a second press restores no old version.
+  expect(buttons(top())).toEqual(["Cancel", "Decompress", "Delete"]);
   expect(callsOf("decompress")).toEqual([["decompress", 1, false]]);
   press("Decompress");
   await settle();
@@ -233,4 +232,136 @@ test("a dialog about a game is there once", async () => {
   showGame(1, true);
   showGame(1, true);
   expect(modals.items).toHaveLength(1);
+});
+
+// A stopped launch without a list
+
+test("without a list, because it failed, a stopped game can be started anyway", async () => {
+  storage.set("shrinkray.incomplete", "[1,2]");
+  backend.instead.list_games = () => ({ ok: false, message: "No answer." });
+  await start();
+  showGame(1, true);
+  expect(top()).toMatch(/isn&#x27;t working.*No answer\..*files.*missing.*steamapps\/\.shrinkray\/1\/restore-kit.*restore\.sh/s);
+  // The first one has the focus.
+  expect(buttons(top())).toEqual(["Close", "Start anyway"]);
+  press("Start anyway");
+  expect([1, 2].map(stopsLaunch)).toEqual([false, true]);
+  expect(storage.get("shrinkray.incomplete")).toBe("[2]");
+  expect(top()).toMatch(/press Play again/);
+  expect(buttons(top())).toEqual(["Close"]);
+});
+
+test("Start anyway is not offered while the list is on its way, nor when there is one", async () => {
+  storage.set("shrinkray.incomplete", "[1]");
+  backend.instead.list_games = () => new Promise(() => {});
+  await start();
+  expect(buttons(dialog(1, true))).toEqual(["Close"]);
+  end();
+  delete backend.instead.list_games;
+  backend.games = [entry(1, "compressed")];
+  await start();
+  backend.instead.list_games = () => ({ ok: false, message: "No answer." });
+  decky.emit("library_changed", {});
+  await settle();
+  expect(known().error).not.toBeNull();
+  expect(buttons(dialog(1, true))).toEqual(["Decompress", "Close"]);
+});
+
+test("Start anyway is not offered for the game that a job works on", async () => {
+  storage.set("shrinkray.incomplete", "[1]");
+  backend.instead.list_games = () => ({ ok: false, message: "No answer." });
+  await start();
+  decky.emit("job_progress", job(1));
+  expect(buttons(dialog(1, true))).not.toContain("Start anyway");
+});
+
+test.each([
+  ["compressed", {}, 250],
+  ["compressed", { reason: "Steam updated it.", updated: true }, 250],
+] as const)("a stopped launch says how long decompressing takes: %s %j", async (state, more, restore_seconds) => {
+  backend.games = [entry(1, state, { ...more, restore_seconds, restore_needs: 12e9 })];
+  await start();
+  expect(dialog(1, true)).toMatch(/~4 min.*12\.0 GB/);
+});
+
+test.each([undefined, null])("a time that is %s is left out", async (restore_seconds) => {
+  backend.games = [entry(1, "compressed", { restore_seconds, restore_needs: 12e9 })];
+  await start();
+  expect(dialog(1, true)).toMatch(/needs 12\.0 GB/);
+  expect(dialog(1, true)).not.toMatch(/~|NaN/);
+});
+
+// Buttons that stay where they are
+
+test("a button of an open dialog never becomes another one", () => {
+  const run = () => {};
+  const labels = (actions: { label: string; isOff?: boolean }[]) =>
+    actions.map(({ label, isOff }) => (isOff ? `(${label})` : label));
+  const look = (rows: ReturnType<typeof arrange>) => [labels(rows.buttons), labels(rows.more)];
+  const cancel = { label: "Cancel", run };
+  const close = { label: "Close", run };
+  const decompress = { label: "Decompress", run };
+  const first = arrange(null, [cancel, close]);
+  expect(look(first)).toEqual([["Cancel", "Close"], []]);
+  // The compression has ended.
+  const second = arrange(first, [decompress, close]);
+  expect(look(second)).toEqual([["(Cancel)", "Close"], ["Decompress"]]);
+  const third = arrange(second, [close]);
+  expect(look(third)).toEqual([["(Cancel)", "Close"], ["(Decompress)"]]);
+  expect(look(arrange(third, [cancel, close]))).toEqual([["Cancel", "Close"], ["(Decompress)"]]);
+});
+
+test("a button that stays does what is right now", () => {
+  const old = vi.fn();
+  const latest = vi.fn();
+  const rows = arrange(arrange(null, [{ label: "Undo", run: old }]), [{ label: "Undo", run: latest }]);
+  rows.buttons[0].run();
+  expect(old).not.toHaveBeenCalled();
+  expect(latest).toHaveBeenCalled();
+});
+
+// The method screen
+
+const estimates = (more = {}) => ({
+  ok: true as const, estimates: [], worth_it: true, total: 5e9, free: null, missing_lists: 0, ...more,
+});
+
+test("Compress is only offered when there is something to compress", () => {
+  const usable = (answer: Parameters<typeof buttonsOf>[0]) =>
+    buttonsOf(answer, { compress() {}, retry() {}, close() {} }).filter(({ isOff }) => !isOff).map(({ label }) => label);
+  expect(usable(null)).toEqual(["Cancel"]);
+  expect(usable(estimates())).toEqual(["Compress", "Cancel"]);
+  expect(usable(estimates({ total: 0 }))).toEqual(["Cancel"]);
+  expect(usable({ ok: false, message: "Close it first." })).toEqual(["Try again", "Cancel"]);
+});
+
+test("Balanced has the focus, and after a choice the chosen one", () => {
+  const preferred = (method: string) => {
+    const html = renderToStaticMarkup(
+      <MethodScreen name="Game" method={method} choose={() => {}} answer={null} buttons={[]} />);
+    expect(html).toMatch(/data-entry="preferred"/);
+    return [...html.matchAll(/<button[^>]*data-preferred[^>]*>.*?<\/button>/g)].map(([button]) => button);
+  };
+  expect(preferred("balanced")).toEqual([expect.stringContaining("Balanced")]);
+  expect(preferred("fast")).toEqual([expect.stringContaining("Fast")]);
+});
+
+test("a button that is off does nothing but keeps the focus, and the new ones have a row of their own", () => {
+  const run = vi.fn();
+  const html = renderToStaticMarkup(
+    <Dialog title="Game" buttons={[{ label: "Cancel", run, isOff: true }, { label: "Close", run }]}
+      more={[{ label: "Decompress", run }]}>text</Dialog>);
+  expect(html).toMatch(/<button[^>]*aria-disabled="true"[^>]*>Cancel<.*<\/div><div.*Decompress/);
+  // A button that is really disabled would lose the focus, and the controller with it.
+  expect(html).not.toMatch(/disabled=""/);
+  drawn.get("Cancel")!();
+  expect(run).not.toHaveBeenCalled();
+  drawn.get("Close")!();
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+test("the cost of decompressing is only told where that is possible", async () => {
+  backend.games = [entry(1, "compressed", { can_restore: false, reason: "It is running.", restore_seconds: 250 })];
+  await start();
+  expect(dialog(1, true)).toMatch(/It is running\.</);
 });

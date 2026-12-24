@@ -164,3 +164,41 @@ test("after the end the menu is as it was, also one that is still open", () => {
   expect(texts(open.render())).toEqual(["Play", "Properties..."]);
   expect(texts(show(Menu, 1))).toEqual(["Play", "Properties..."]);
 });
+
+test("the app id inside the menu counts more than the one outside, and a difference is logged", () => {
+  const Menu = makeMenu(() => [createElement("item", { app: { appid: 2 } } as any, "x"), properties]);
+  start(Menu);
+  // The one outside can be left over from the menu of another game.
+  expect(texts(show(Menu, 1))[1]).toBe("Decompress…");
+  show(Menu, 1);
+  expect(logged.filter((line) => /menu.*two.*app ids/.test(line))).toHaveLength(1);
+});
+
+test("two app ids that are the same are no difference", () => {
+  const Menu = makeMenu(() => [createElement("item", { app: { appid: "2" } } as any, "x"), properties]);
+  start(Menu);
+  show(Menu, 2);
+  expect(logged.some((line) => /two.*app ids/.test(line))).toBe(false);
+});
+
+test("a menu whose render can't be replaced is still drawn", () => {
+  const Menu = makeMenu();
+  const original = Menu.prototype.render;
+  Menu.prototype.render = function (this: any) {
+    const value = () => original.call(this);
+    if (!Object.hasOwn(this, "render")) Object.defineProperty(this, "render", { value, writable: false });
+    return original.call(this);
+  };
+  start(Menu);
+  expect(texts(show(Menu, 1))).toEqual(["Play", "Compress…", "Properties..."]);
+  expect(logged.some((line) => /menu.*render/.test(line))).toBe(true);
+});
+
+test("how the menu was found is logged once", () => {
+  const Menu = makeMenu();
+  start(Menu);
+  show(Menu, 1);
+  show(Menu, 2);
+  expect(logged.filter((line) => /the game menu was found/.test(line))).toHaveLength(1);
+  expect(logged.filter((line) => /the game menu has its entry/.test(line))).toHaveLength(1);
+});

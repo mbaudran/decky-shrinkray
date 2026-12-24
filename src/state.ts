@@ -3,7 +3,8 @@
 import { toaster } from "@decky/api";
 import { useSyncExternalStore } from "react";
 
-import { type Entry, type GameList, type GameState, listen, listGames, log } from "./api";
+import { type Entry, type GameList, type GameState, type Job, listen, listGames } from "./api";
+import { log } from "./log";
 
 export type Section = "compressed" | "away" | "installed";
 
@@ -36,8 +37,8 @@ const watchers = new Set<() => void>();
 /** Tells an answer for this start of the interface from one for an earlier start. 0 when stopped. */
 let session = 0;
 let sessions = 0;
-let reading: Promise<void> | null = null;
-let readingAgain: Promise<void> | null = null;
+let reading: Promise<boolean> | null = null;
+let readingAgain: Promise<boolean> | null = null;
 let failures = 0;
 let retry: ReturnType<typeof setTimeout> | undefined;
 /** Counts the events about jobs, to notice one that came while a list was on its way. */
@@ -112,9 +113,9 @@ export function startState(): () => void {
   };
 }
 
-/** Read the list. It is over when one has arrived that was asked for after this call. */
-export function reload(): Promise<void> {
-  if (!session) return Promise.resolve();
+/** Read the list. The answer is whether one has arrived that was asked for after this call. */
+export function reload(): Promise<boolean> {
+  if (!session) return Promise.resolve(false);
   if (!reading) return (reading = read());
   readingAgain ??= reading.then(() => {
     readingAgain = null;
@@ -123,20 +124,20 @@ export function reload(): Promise<void> {
   return readingAgain;
 }
 
-async function read(): Promise<void> {
+async function read(): Promise<boolean> {
   const mine = session;
-  if (!mine) return;
+  if (!mine) return false;
   clearTimeout(retry);
   const eventsBefore = jobEvents;
   const answer = await listGames();
-  if (session !== mine) return;
+  if (session !== mine) return false;
   reading = null;
   if (!answer.ok) {
     change({ error: answer.message });
     const wait = RETRY_SECONDS[Math.min(failures++, RETRY_SECONDS.length - 1)];
     clearTimeout(retry);
     retry = setTimeout(() => void reload(), wait * 1000);
-    return;
+    return false;
   }
   failures = 0;
   const { games, leftovers, queue } = answer;
@@ -146,6 +147,7 @@ async function read(): Promise<void> {
   now = { ...now, games, leftovers, queue, job, loaded: true, error: null };
   rememberIncomplete();
   change({});
+  return true;
 }
 
 export const findEntry = (appid: number, library?: string): Entry | undefined =>
@@ -174,11 +176,15 @@ export function stopsLaunch(appid: number): boolean {
   return entry !== undefined && (entry.state === "unavailable" || isIncomplete(entry));
 }
 
+/** Whether the job has not touched the game yet. It can wait for hours like that. */
+export const isUntouched = ({ kind, step }: Job) => kind === "compress" && (step === "prepare" || step === "check");
+
 /**
  * Whether Steam should not download this game now, because ShrinkRay has some of its files.
  * A damaged game is repaired by a download, so that one is wanted.
  */
 export function lacksFiles(appid: number): boolean {
+  if (now.job?.appid === appid && isUntouched(now.job)) return false;
   const entry = findEntry(appid);
   return entry !== undefined && entry.state !== "damaged" && isIncomplete(entry);
 }
@@ -189,6 +195,13 @@ function rememberIncomplete(): void {
   if (now.job) appids.add(now.job.appid);
   remembered = appids;
   storeAppids(INCOMPLETE_KEY, appids);
+}
+
+/** The user knows better about this one: without a list, its launch is not stopped any more. */
+export function forgetIncomplete(appid: number): void {
+  remembered.delete(appid);
+  rememberIncomplete();
+  change({});
 }
 
 // What the user is told, and how the panel looks

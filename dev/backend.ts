@@ -13,12 +13,13 @@ function game(name: string, size: number, more: Partial<Entry> = {}): Entry {
     appid: ++lastAppid, name, library: "/games", size: size * GB, state, unfinished: null, saved_bytes: 0,
     method: null, can_compress: state === "normal", can_restore: state === "compressed", can_resume: false,
     can_undo: false, can_delete: false, can_forget: false, updated: false, problem: null, reason: null,
-    restore_needs: null, free: 14.2 * GB, ...more,
+    restore_needs: null, restore_seconds: null, free: 14.2 * GB, ...more,
   };
 }
 
 const compressed = (name: string, size: number, more: Partial<Entry> = {}) => game(name, size, {
-  state: "compressed", saved_bytes: size * 0.36 * GB, method: "balanced", restore_needs: (size * 0.4 + 1) * GB, ...more,
+  state: "compressed", saved_bytes: size * 0.36 * GB, method: "balanced", restore_needs: (size * 0.4 + 1) * GB,
+  restore_seconds: size * 5, ...more,
 });
 
 const plain = () => [
@@ -80,6 +81,8 @@ interface Scene {
   fail?: string[];
   silent?: string[];
   estimates?: object;
+  /** The interface knows from the last time which games are compressed. */
+  isRemembered?: boolean;
 }
 
 export const SCENES: Record<string, Scene> = {
@@ -98,6 +101,7 @@ export const SCENES: Record<string, Scene> = {
   empty: {},
   loading: { silent: ["list_games"] },
   "failed list": { fail: ["list_games"] },
+  broken: { games: plain, fail: ["list_games"], isRemembered: true },
   "failed calls": {
     games: everyState, fail: ["compress", "decompress", "resume", "undo", "delete_archive", "forget_game", "get_estimates"],
   },
@@ -113,6 +117,10 @@ export function startBackend(name: string): Entry[] {
   const scene = SCENES[name];
   let games = scene.games?.() ?? [];
   let leftovers = scene.leftovers?.() ?? [];
+  if (scene.isRemembered) {
+    const appids = games.filter((each) => each.state === "compressed").map((each) => each.appid);
+    localStorage.setItem("shrinkray.incomplete", JSON.stringify(appids));
+  }
   const queue: Queued[] = [];
   const modes = new Map<number, number>();
   let job: Job | null = null;

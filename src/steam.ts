@@ -3,8 +3,9 @@
 import { Router } from "@decky/ui";
 
 import {
-  type Answer, clearUpdateMode, compress, getUpdateMode, log, saveUpdateMode, setRunningGames,
+  type Answer, clearUpdateMode, compress, getUpdateMode, saveUpdateMode, setRunningGames,
 } from "./api";
+import { log } from "./log";
 import {
   known, lacksFiles, loadAppids, nameOf, reload, setStarting, stopsLaunch, storeAppids, subscribe, tell,
 } from "./state";
@@ -18,8 +19,15 @@ const TAKE_LOOKS = 4;
 const RUNNING_LOOK_SECONDS = 15;
 /** How far Steam's list of running games may be behind its notification. */
 const RUNNING_DELAY_SECONDS = 3;
-/** After this time, a launch that Steam has not told about has failed. */
-const LAUNCH_SECONDS = 45;
+/**
+ * Steam tells when a launch is over. This is only for one that it never tells about, so that no job
+ * waits for ever. Shaders, the cloud or an agreement can take a long time.
+ */
+const LAUNCH_SECONDS = 1800;
+/** When to look whether a download that was removed is gone. */
+const REMOVED_SECONDS = 5;
+/** Steam's id for this device. SteamGridDB's plugin takes any other for another device, too. */
+const THIS_DEVICE = "0";
 const REMOVED_KEY = "shrinkray.removed-downloads";
 
 type Handle = { unregister: () => void };
@@ -37,6 +45,21 @@ function logOnce(line: string, key = line): void {
   logged.add(key);
   log(line);
 }
+
+const isObject = (value: any): boolean => typeof value === "object" && value !== null;
+
+/** What something from Steam looks like, for the log. It has no texts, and no id of a person or a device. */
+function describe(value: any, name = "", depth = 4): string {
+  if (name === "remote_client_id") return value === THIS_DEVICE ? `"${THIS_DEVICE}"` : `another ${typeof value}`;
+  if (/account|steamid|user|owner|friend/i.test(name)) return "hidden";
+  if (typeof value === "string") return "text";
+  if (!isObject(value)) return String(value);
+  if (depth === 0) return "...";
+  if (Array.isArray(value)) return value.length === 0 ? "[]" : `[${value.length} of ${describe(value[0], "", depth - 1)}]`;
+  return `{${Object.keys(value).map((key) => `${key}: ${describe(value[key], key, depth - 1)}`).join(", ")}}`;
+}
+
+const keysOf = (value: any) => (isObject(value) ? Object.keys(value).sort().join() : typeof value);
 
 /** Call Steam. If that fails, log it and return undefined. */
 function attempt<T>(what: string, run: () => T): T | undefined {
@@ -100,6 +123,7 @@ export function startSteam(onLaunchStopped: (appid: number) => void): () => void
   isSettling = false;
   queued = new Set();
   removed = loadAppids(REMOVED_KEY);
+  removing.clear();
   launching.clear();
   started.clear();
   sent = null;
@@ -109,7 +133,7 @@ export function startSteam(onLaunchStopped: (appid: number) => void): () => void
       if (action !== "LaunchApp") return;
       const appid = Number(app);
       if (!stopsLaunch(appid)) {
-        expectRunning(appid);
+        expectRunning(appid, actionId);
         return;
       }
       // First of all: everything else is slower than the launch.
@@ -117,6 +141,9 @@ export function startSteam(onLaunchStopped: (appid: number) => void): () => void
       log(`stopped the launch of ${appid}`);
       attempt("the dialog about a stopped launch", () => onLaunchStopped(appid));
     }));
+  listenTo("Apps.RegisterForGameActionEnd", () => client().Apps.RegisterForGameActionEnd(onLaunchOver));
+  listenTo("Apps.RegisterForGameActionShowError", () =>
+    client().Apps.RegisterForGameActionShowError(onLaunchOver));
   listenTo("GameSessions.RegisterForAppLifetimeNotifications", () =>
     client().GameSessions.RegisterForAppLifetimeNotifications(onLifetime));
   listenTo("Downloads.RegisterForDownloadItems", () =>
@@ -125,12 +152,19 @@ export function startSteam(onLaunchStopped: (appid: number) => void): () => void
   listenTo("InstallFolder.RegisterForInstallFolderChanges", () =>
     client().InstallFolder.RegisterForInstallFolderChanges(() => void reload()));
 
-  let games = known().games;
+  const lacking = () => {
+    const { job } = known();
+    return job && lacksFiles(job.appid) ? job.appid : null;
+  };
+  let { games } = known();
+  let lackingBefore = lacking();
   const unsubscribe = subscribe(() => {
-    if (games === known().games) return;
+    const isNewList = games !== known().games;
+    const isNewJob = lackingBefore !== lacking();
     games = known().games;
-    checkDownloads();
-    void putModesBack();
+    lackingBefore = lacking();
+    if (isNewList || isNewJob) checkDownloads();
+    if (isNewList) void putModesBack();
   });
   lookAgain();
 
@@ -147,8 +181,8 @@ export function startSteam(onLaunchStopped: (appid: number) => void): () => void
 
 /** Started, says Steam's notification: instance -> app id. */
 const started = new Map<number, number>();
-/** Launches that Steam has begun, with the function that ends the waiting for the game. */
-const launching = new Map<number, () => void>();
+/** Launches that Steam has begun: app id -> the action, and the function that ends the waiting for the game. */
+const launching = new Map<number, { actionId: number; end: () => void }>();
 /** The list that the backend has. */
 let sent: string | null = null;
 
@@ -156,7 +190,12 @@ let sent: string | null = null;
 function steamsRunningGames(): number[] | undefined {
   try {
     const apps: Iterable<any> | undefined = (Router as any)?.RunningApps;
-    if (apps) return Array.from(apps, (app) => Number(app?.appid)).filter(Number.isInteger);
+    if (apps) {
+      const all = Array.from(apps);
+      const first = all.length === 0 ? "nothing" : `${typeof all[0]?.appid} appid in ${keysOf(all[0])}`;
+      logOnce(`RunningApps gives ${first}`.slice(0, 600));
+      return all.map((app) => Number(app?.appid)).filter(Number.isInteger);
+    }
     logOnce("Steam has no list of the running games");
   } catch (error) {
     logOnce(`Steam's list of the running games failed: ${error}`);
@@ -185,11 +224,11 @@ function lookAgain(): void {
 }
 
 function onLifetime(event: any): void {
-  logOnce(`a game started or ended: ${JSON.stringify(event)}`, "lifetime");
+  logOnce(`a game started or ended: ${describe(event)}`, `lifetime ${keysOf(event)} ${event?.bRunning}`);
   const appid = Number(event?.unAppID);
   if (event?.bRunning) started.set(event.nInstanceID, appid);
   else started.delete(event?.nInstanceID);
-  launching.get(appid)?.();
+  launching.get(appid)?.end();
   // Steam's own list may be behind.
   const running = new Set(steamsRunningGames() ?? started.values());
   if (event?.bRunning) running.add(appid);
@@ -199,18 +238,27 @@ function onLifetime(event: any): void {
 }
 
 /** Count a game that is being started as running, so that no job begins to work on it meanwhile. */
-function expectRunning(appid: number): void {
+function expectRunning(appid: number, actionId: number, seconds = LAUNCH_SECONDS): void {
   if (!Number.isInteger(appid)) return;
-  launching.get(appid)?.();
-  const cancelTimer = after(LAUNCH_SECONDS, () => {
+  launching.get(appid)?.end();
+  const cancelTimer = after(seconds, () => {
     launching.delete(appid);
     lookAtRunning();
   });
-  launching.set(appid, () => {
-    cancelTimer();
-    launching.delete(appid);
+  launching.set(appid, {
+    actionId,
+    end() {
+      cancelTimer();
+      launching.delete(appid);
+    },
   });
   lookAtRunning();
+}
+
+/** A launch is over: the game runs, or it failed. Which of the two, Steam's list tells in a moment. */
+function onLaunchOver(actionId: number): void {
+  const found = [...launching].find(([, launch]) => launch.actionId === actionId);
+  if (found) expectRunning(found[0], actionId, RUNNING_DELAY_SECONDS);
 }
 
 // The update setting
@@ -328,16 +376,25 @@ async function putModesBack(): Promise<void> {
   isSettling = false;
 }
 
+/** Give a game the setting that was kept. Returns whether Steam has one that the user wants. */
+async function isModeRight(appid: number, kept: number): Promise<boolean> {
+  // ShrinkRay has not changed it.
+  if (kept === ON_LAUNCH) return true;
+  const mode = await readMode(appid);
+  if (mode === undefined) return false;
+  // Neither what ShrinkRay has set nor what was there before: the user has changed it. That one stays.
+  if (mode !== ON_LAUNCH && mode !== kept) return true;
+  // Also if Steam says that it is right already: what it says can be old.
+  return setMode(appid, kept);
+}
+
 /** Returns whether there is nothing left to do. If not, the next list tries again. */
 async function putModeBack(appid: number): Promise<boolean> {
   if (!isWhole(appid)) return false;
   const kept = await getUpdateMode(appid);
   if (!kept.ok) return false;
   if (typeof kept.mode !== "number") return true;
-  const mode = await readMode(appid);
-  // If it is another one than ShrinkRay has set, the user has changed it. That one stays.
-  const isOurs = mode === ON_LAUNCH && kept.mode !== ON_LAUNCH;
-  if (mode === undefined || (isOurs && !await setMode(appid, kept.mode))) {
+  if (!await isModeRight(appid, kept.mode)) {
     if (!logged.has(`mode ${appid}`)) {
       tell(`The update setting of ${nameOf(appid)} could not be put back. Check it in Steam: open the ` +
         "game's Properties, then Updates.");
@@ -354,34 +411,44 @@ async function putModeBack(appid: number): Promise<boolean> {
 let queued = new Set<number>();
 /** Games that were removed from it once. They are not removed again until they were whole. */
 let removed = new Set<number>();
+/** Games whose download is about to be removed. */
+const removing = new Set<number>();
 
 /**
- * The app ids in Steam's download queue.
- *
- * Steam sends [{remote_client_id, item_data: [item]}], although [item] is what is documented.
- * unknown is what is neither of the two.
+ * What Steam sends, as groups of items: [{remote_client_id, item_data: [item]}], although [item] is
+ * what is documented. That one names no device, so it can only be about this one.
  */
-export function readDownloads(items: unknown): { queued: number[]; items: any[]; unknown: unknown[] } {
-  const all: any[] = [];
-  const unknown: unknown[] = [];
-  for (const each of Array.isArray(items) ? items : [items]) {
-    for (const item of Array.isArray(each?.item_data) ? each.item_data : [each]) {
-      (Number.isInteger(item?.appid) ? all : unknown).push(item);
-    }
-  }
-  // What is done stays in the list. An index of -1 is for what is not scheduled.
-  const isQueued = (item: any) => item.active === true || (!item.completed && (item.queue_index ?? 0) >= 0);
-  return { queued: [...new Set<number>(all.filter(isQueued).map((item) => item.appid))], items: all, unknown };
+function groupsOf(sent: unknown): { isOwn: boolean; items: any[]; group: any }[] {
+  return (Array.isArray(sent) ? sent : [sent]).map((group) => {
+    const isGroup = Array.isArray(group?.item_data);
+    const device = isGroup ? group.remote_client_id : group?.remote_client_id ?? THIS_DEVICE;
+    return { isOwn: device === THIS_DEVICE, items: isGroup ? group.item_data : [group], group };
+  });
 }
 
-const shapeOf = (value: any) =>
-  value && typeof value === "object" ? Object.keys(value).sort().join() : typeof value;
+/** The app ids in this device's download queue. */
+export function readDownloads(sent: unknown): number[] {
+  // What is done stays in the list. An index of -1 is for what is not scheduled.
+  const isQueued = (item: any) => Number.isInteger(item?.appid)
+    && (item.active === true || (!item.completed && (item.queue_index ?? 0) >= 0));
+  const own = groupsOf(sent).filter(({ isOwn }) => isOwn).flatMap(({ items }) => items);
+  return [...new Set<number>(own.filter(isQueued).map((item) => item.appid))];
+}
 
-function onDownloads(sentItems: unknown): void {
-  const { queued: latest, items, unknown } = readDownloads(sentItems);
-  for (const each of [...unknown, ...items]) {
-    logOnce(`a download item: ${JSON.stringify(each)?.slice(0, 600)}`, `item ${shapeOf(each)}`);
+/** Each kind of item once, because this comes with every change of the progress. */
+function logDownloads(sent: unknown): void {
+  for (const { isOwn, items, group } of groupsOf(sent)) {
+    for (const item of items.length > 0 ? items : [null]) {
+      const shown = Array.isArray(group?.item_data) ? { ...group, item_data: item === null ? [] : [item] } : group;
+      const kind = `downloads ${isOwn} ${keysOf(group)} ${item === null ? "none" : keysOf(item)}`;
+      if (!logged.has(kind)) logOnce(`the download list has ${describe(shown)}`, kind);
+    }
   }
+}
+
+function onDownloads(sent: unknown): void {
+  attempt("logging the downloads", () => logDownloads(sent));
+  const latest = readDownloads(sent);
   for (const appid of latest) {
     if (!queued.has(appid) && removed.has(appid) && lacksFiles(appid)) {
       log(`the download of ${appid} is there again and is left alone`);
@@ -407,19 +474,24 @@ function keepRemoved(appids: Iterable<number>): void {
 }
 
 async function removeDownload(appid: number): Promise<void> {
-  // At once, so that it is not done twice.
-  keepRemoved([...removed, appid]);
-  // The user may just have deleted the compressed files, to let Steam download the game.
-  await Promise.race([reload(), sleep(RUNNING_DELAY_SECONDS)]);
+  if (removing.has(appid)) return;
+  removing.add(appid);
+  // The user may just have deleted the compressed files, to let Steam download the game. So only a
+  // fresh list counts. Without one, nothing is done: the next list leads here again.
+  const isFresh = await reload();
   if (!isOn) return;
-  if (!lacksFiles(appid) || !queued.has(appid)) {
-    keepRemoved([...removed].filter((each) => each !== appid));
-    return;
-  }
+  removing.delete(appid);
+  if (!isFresh || !lacksFiles(appid) || !queued.has(appid) || removed.has(appid)) return;
+  // Before Steam is asked, because it can answer with a new list at once.
+  keepRemoved([...removed, appid]);
   const name = nameOf(appid);
-  const isDone = await order("Downloads.RemoveFromDownloadList", () =>
-    client().Downloads.RemoveFromDownloadList(appid));
-  log(`the download of ${appid} was ${isDone ? "" : "not "}removed from the queue`);
+  const isDone = await order("Downloads.RemoveFromDownloadList", async () => {
+    const answer = await client().Downloads.RemoveFromDownloadList(appid);
+    logOnce(`RemoveFromDownloadList gave ${describe(answer)}`);
+  });
+  if (!isOn) return;
+  after(REMOVED_SECONDS, () =>
+    log(`after RemoveFromDownloadList, the download of ${appid} is ${queued.has(appid) ? "still there" : "gone"}`));
   tell(isDone
     ? `Steam wanted to download ${name}, but ShrinkRay has some of its files. So the download was taken ` +
       "out of the queue. Decompress the game first."

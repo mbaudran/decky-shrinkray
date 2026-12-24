@@ -1,6 +1,8 @@
 // The calls to the backend and its events. main.py lists them, too.
 import { addEventListener, callable, removeEventListener } from "@decky/api";
 
+import { log } from "./log";
+
 export type GameState =
   | "normal" | "queued" | "working" | "paused" | "compressed" | "interrupted" | "leftover" | "damaged"
   | "blocked" | "unavailable";
@@ -28,6 +30,8 @@ export interface Entry {
   problem: "conflict" | "damaged" | null;
   reason: string | null;
   restore_needs: number | null;
+  /** Missing if the backend is older. */
+  restore_seconds?: number | null;
   free: number | null;
 }
 
@@ -97,11 +101,6 @@ const NO_ANSWER = "ShrinkRay did not answer. Try again. If this comes back, rest
 const ANSWER_SECONDS = 30;
 /** An estimate reads a part of the game, and can wait for the one before it to stop. */
 const ESTIMATE_SECONDS = 180;
-
-/** Only the console of Steam's interface gets these lines: the backend has no call for a log. */
-export function log(line: string): void {
-  console.log("[ShrinkRay]", line);
-}
 
 /** A call that always answers: a backend that fails, or is gone, is a refusal too. */
 function call<Args extends unknown[], T = object>(

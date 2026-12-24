@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import {
-  clearNotices, findEntry, known, lacksFiles, reload, showMore, startState, stopsLaunch, subscribe, tell,
+  clearNotices, findEntry, forgetIncomplete, known, lacksFiles, reload, showMore, startState, stopsLaunch, subscribe, tell,
 } from "../state";
 import { callsOf, decky, entry, fakeBackend, type FakeBackend, fakeStorage, job, settle } from "./helpers";
 
@@ -308,4 +308,40 @@ test("a damaged game may download: that is how it is repaired", async () => {
   ];
   await start();
   expect([1, 2, 3, 4, 5].map(lacksFiles)).toEqual([true, false, false, true, false]);
+});
+
+test.each([
+  ["compress", "prepare", false], ["compress", "check", false], ["compress", "compress", true],
+  ["compress", "turn_back", true], ["resume", "prepare", true], ["resume", "check", true],
+  ["undo", "prepare", true], ["decompress", "prepare", true],
+] as const)("a job to %s in the step %s: files missing is %s, and it can't start", async (kind, step, missing) => {
+  for (const state of ["working", "paused"] as const) {
+    backend.games = [entry(1, state), entry(2, "compressed")];
+    backend.job = job(1, { kind, step, state });
+    await start();
+    expect(lacksFiles(1)).toBe(missing);
+    expect(lacksFiles(2)).toBe(true);
+    expect(stopsLaunch(1)).toBe(true);
+    stop();
+  }
+});
+
+test("one remembered game can be forgotten, for a backend that never answers", async () => {
+  storage.set("shrinkray.incomplete", "[1,2]");
+  backend.instead.list_games = () => ({ ok: false, message: "No." });
+  await start();
+  forgetIncomplete(1);
+  expect([1, 2].map(stopsLaunch)).toEqual([false, true]);
+  stop();
+  await start();
+  expect([1, 2].map(stopsLaunch)).toEqual([false, true]);
+});
+
+test("reload tells whether a list has arrived", async () => {
+  await start();
+  expect(await reload()).toBe(true);
+  backend.instead.list_games = () => ({ ok: false, message: "No." });
+  expect(await reload()).toBe(false);
+  stop();
+  expect(await reload()).toBe(false);
 });

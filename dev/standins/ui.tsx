@@ -51,9 +51,16 @@ export function Field(props: Props) {
   );
 }
 
-export const DialogButton = ({ onClick, disabled, children, style }: Props) => (
-  <button className="button" onClick={onClick} disabled={disabled} style={style as CSSProperties}>{children}</button>
-);
+/** What the buttons of dialogs do that were drawn, by their text, so that a test can press them. */
+export const drawn = new Map<unknown, () => void>();
+
+export function DialogButton({ onClick, disabled, preferredFocus, children, style, ...rest }: Props) {
+  if (!disabled) drawn.set(children, onClick);
+  return (
+    <button className="button" onClick={onClick} disabled={disabled} style={style as CSSProperties}
+      data-preferred={preferredFocus || undefined} aria-disabled={rest["aria-disabled"]}>{children}</button>
+  );
+}
 export const DialogButtonPrimary = ({ onClick, disabled, children, style }: Props) => (
   <button className="button primary" onClick={onClick} disabled={disabled} style={style as CSSProperties}>{children}</button>
 );
@@ -70,7 +77,12 @@ export const ProgressBar = ({ nProgress, indeterminate }: Props) => (
   </div>
 );
 
-export const Focusable = ({ children, style }: Props) => <div style={style as CSSProperties}>{children}</div>;
+export enum NavEntryPositionPreferences { FIRST, LAST, MAINTAIN_X, MAINTAIN_Y, PREFERRED_CHILD }
+
+export const Focusable = ({ children, style, navEntryPreferPosition: entry }: Props) => (
+  <div style={style as CSSProperties}
+    data-entry={entry === NavEntryPositionPreferences.PREFERRED_CHILD ? "preferred" : undefined}>{children}</div>
+);
 export const DialogHeader = ({ children }: Props) => <h1>{children}</h1>;
 export const DialogBody = ({ children }: Props) => <div className="body">{children}</div>;
 export const DialogBodyText = ({ children }: Props) => <p>{children}</p>;
@@ -78,8 +90,12 @@ export const DialogFooter = ({ children }: Props) => <footer>{children}</footer>
 
 export function ModalRoot({ children, closeModal }: Props) {
   const box = useRef<HTMLDivElement>(null);
-  // Steam gives the focus to the first thing that can have it, and B closes.
-  useEffect(() => box.current?.querySelector<HTMLElement>("button, [tabindex]")?.focus(), []);
+  // Steam gives the focus to the first thing that can have it, or to the one that its group prefers. B closes.
+  useEffect(() => {
+    const first = box.current?.querySelector<HTMLElement>("button:enabled, [tabindex]");
+    const preferred = first?.closest("[data-entry=preferred]")?.querySelector<HTMLElement>("[data-preferred]");
+    (preferred ?? first)?.focus();
+  }, []);
   return (
     <div className="shade" onKeyDown={(event) => event.key === "Escape" && closeModal?.()}>
       <div className="modal" ref={box}>{children}</div>

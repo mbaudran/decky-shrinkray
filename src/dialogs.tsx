@@ -4,10 +4,10 @@ import { useEffect } from "react";
 
 import { type Answer, cancel, deleteArchive, type Entry, forgetGame, type Job, restoreCalls, type RestoreKind }
   from "./api";
-import { jobText, needed, percent, size } from "./format";
+import { aboutTime, jobText, needed, percent, size } from "./format";
 import { MethodModal } from "./MethodModal";
-import { type Action, Dialog, type ModalProps, show } from "./modal";
-import { findEntry, reload, stopsLaunch, tell, useKnown } from "./state";
+import { type Action, Dialog, type ModalProps, show, useRows } from "./modal";
+import { findEntry, forgetIncomplete, reload, stopsLaunch, tell, useKnown } from "./state";
 
 const RESTORE_LABELS: Record<RestoreKind, string> = { decompress: "Decompress", resume: "Continue", undo: "Undo" };
 
@@ -75,7 +75,7 @@ export const showMethods = askToCompress;
 
 // Dialogs that ask
 
-/** Cancel is the first button here, so that a quick second press deletes nothing. */
+/** Cancel is the first button here, so that a quick second press changes nothing. */
 const cancelFirst = (closeModal: (() => void) | undefined, label: string, run: () => void): Action[] => [
   { label: "Cancel", run: () => closeModal?.() },
   { label, run: () => { closeModal?.(); run(); } },
@@ -90,9 +90,8 @@ interface UpdatedProps extends ModalProps {
 function UpdatedDialog({ entry, kind, message, closeModal }: UpdatedProps) {
   return (
     <Dialog title={`${entry.name} was updated`} closeModal={closeModal} buttons={[
-      { label: RESTORE_LABELS[kind], run: () => { closeModal?.(); void restoreGame(kind, entry, true); } },
+      ...cancelFirst(closeModal, RESTORE_LABELS[kind], () => void restoreGame(kind, entry, true)),
       { label: "Delete", run: () => { closeModal?.(); askToDelete(entry); } },
-      { label: "Cancel", run: () => closeModal?.() },
     ]}>
       {message}
     </Dialog>
@@ -131,10 +130,23 @@ export function JobProgress({ job, name }: { job: Job; name?: string }) {
   );
 }
 
-function roomText({ restore_needs: needs, free }: Entry): string {
-  if (needs === null) return "";
-  return ` That needs ${needed(needs)} of free space${free === null ? "" : `, and ${size(free)} is free`}.`;
+/** What decompressing takes, as far as that is known. */
+function costText({ can_restore, restore_needs: needs, restore_seconds: seconds, free }: Entry): string {
+  if (!can_restore) return "";
+  const costs = [];
+  if (typeof seconds === "number") costs.push(`takes ${aboutTime(seconds)}`);
+  if (needs !== null) costs.push(`needs ${needed(needs)} of free space`);
+  if (costs.length === 0) return "";
+  return ` Decompressing ${costs.join(" and ")}${needs === null || free === null ? "" : `, and ${size(free)} is free`}.`;
 }
+
+/** For a game that was compressed the last time, when the backend doesn't answer at all. */
+const brokenText = (appid: number, error: string) =>
+  `ShrinkRay isn't working, so it can't tell whether this game is whole. ${error}\n\n` +
+  "If the game is still compressed, some of its files are missing, and it may not run. You can get them back " +
+  `without ShrinkRay: in Desktop Mode, open steamapps/.shrinkray/${appid}/restore-kit in the Steam library ` +
+  "that has the game, and start restore.sh. README.txt in that folder explains it.\n\n" +
+  "If the game is whole again, choose Start anyway.";
 
 /** This stays open while things change, so it always shows the game as it is now. */
 export function GameDialog({ appid, isStopped, closeModal }: ModalProps & { appid: number; isStopped: boolean }) {
@@ -145,6 +157,9 @@ export function GameDialog({ appid, isStopped, closeModal }: ModalProps & { appi
   const ownJob = job?.appid === appid ? job : null;
   const waiting = queue.find((each) => each.appid === appid);
 
+  // No list has arrived, so what was remembered the last time is all there is, and it can be wrong.
+  const isGuess = isStopped && !loaded && error !== null && !ownJob;
+
   // Who wanted to play does not want to compress.
   const buttons = ownJob || !entry ? [] : actionsOf(isStopped ? { ...entry, can_compress: false } : entry);
   // Only a compression that is cancelled leaves a game that can be played.
@@ -153,24 +168,30 @@ export function GameDialog({ appid, isStopped, closeModal }: ModalProps & { appi
     buttons.push({ label: "Cancel", run: () => cancelJob(appid) });
   }
 
+  buttons.push({ label: "Close", run: () => closeModal?.() });
+  // Steam's own Play button is the sure way to start it, and nothing stops that any more.
+  if (isGuess && stopsLaunch(appid)) buttons.push({ label: "Start anyway", run: () => forgetIncomplete(appid) });
+
+  const canStart = "This game can start now. Close this and press Play again.";
   let text = "";
-  if (!loaded) text = error ?? "ShrinkRay is still reading your games. Wait a moment.";
+  if (isGuess) text = stopsLaunch(appid) ? brokenText(appid, error) : canStart;
+  else if (!loaded) text = error ?? "ShrinkRay is still reading your games. Wait a moment.";
   else if (ownJob) {
     text = "ShrinkRay is working on this game. You get a message when it is done.";
     if (canCancel) text += " Choose Cancel to get the game back as it was.";
   }
   else if (waiting) text = "This game waits for its turn. You get a message when it is done.";
-  else if (entry?.reason) text = entry.reason;
+  else if (entry?.reason) text = entry.reason + costText(entry);
   else if (entry?.state === "compressed") {
-    text = `This game is compressed. Decompress it before you play.${roomText(entry)}`;
-  } else if (isStopped && !stopsLaunch(appid)) text = "This game can start now. Close this and press Play again.";
+    text = `This game is compressed. Decompress it before you play.${costText(entry)}`;
+  } else if (isStopped && !stopsLaunch(appid)) text = canStart;
 
   // Without the list, only the title of the plugin is sure.
   const name = entry?.name ?? ownJob?.name ?? "ShrinkRay";
   const isStillStopped = isStopped && stopsLaunch(appid);
   return (
     <Dialog title={isStillStopped && entry ? `${name} can't start now` : name} closeModal={closeModal}
-      buttons={[...buttons, { label: "Close", run: () => closeModal?.() }]}>
+      {...useRows(buttons)}>
       {text}
       {ownJob && <JobProgress job={ownJob} />}
     </Dialog>

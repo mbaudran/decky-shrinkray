@@ -110,6 +110,8 @@ export function fakeSteam() {
     client: {
       Apps: {
         RegisterForGameActionStart: register("launch"),
+        RegisterForGameActionEnd: register("launch end"),
+        RegisterForGameActionShowError: register("launch error"),
         CancelGameAction: (id: number) => void steam.done.push(["cancel", id]),
         RegisterForAppDetails: (appid: number, callback: (details: any) => void) => {
           const handle = register("details")(callback);

@@ -18,6 +18,8 @@ const updateModes = new Map<number, number>();
 (globalThis as any).SteamClient = {
   Apps: {
     RegisterForGameActionStart: register("launch"),
+    RegisterForGameActionEnd: register("launch end"),
+    RegisterForGameActionShowError: register("launch error"),
     CancelGameAction: () => {},
     RegisterForAppDetails: (appid: number, callback: (details: object) => void) => {
       setTimeout(() => callback({ eAutoUpdateValue: updateModes.get(appid) ?? 0 }), 50);
