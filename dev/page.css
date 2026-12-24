@@ -1,0 +1,34 @@
+/* Roughly how Steam looks. The panel has the width it has on a Deck. */
+* { box-sizing: border-box; }
+body { margin: 0; background: #0a0d12; color: #dcdedf; font: 16px/1.35 "Motiva Sans", Arial, sans-serif; }
+#root { display: flex; width: 1280px; height: 800px; }
+.tools { flex: 1; padding: 16px; font-size: 14px; overflow: auto; }
+.tools a, .tools button { display: inline-block; margin: 0 8px 8px 0; padding: 4px 8px; background: #1f2630;
+  color: #9fb4c8; border: 0; font: inherit; text-decoration: none; cursor: pointer; }
+.tools a.on { background: #1a9fff; color: #fff; }
+.panel { width: 348px; padding: 0 16px 20px; background: #0e141b; overflow: auto; }
+.panel > .title { margin: 0 -16px 8px; padding: 12px 16px; font-weight: 700; background: #171d25; }
+section { margin-bottom: 20px; }
+h2 { margin: 0 0 4px; font-size: 14px; letter-spacing: 0.5px; text-transform: uppercase; color: #dcdedf; }
+.field { padding: 8px 0; }
+.field.line { border-bottom: 1px solid #23262e; }
+.field:focus { outline: none; background: #3d4450; box-shadow: 0 0 0 6px #3d4450; }
+.main { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.below > .main { display: block; }
+.label { display: flex; gap: 8px; overflow-wrap: anywhere; }
+.description { margin-top: 4px; font-size: 12px; line-height: 16px; color: #b8bcbf; overflow-wrap: anywhere; }
+.below .children { margin-top: 6px; }
+.button { width: 100%; padding: 10px 16px; border: 0; border-radius: 2px; background: #23262e; color: #fff;
+  font: inherit; cursor: pointer; }
+.button:focus { outline: none; background: #fff; color: #0e141b; }
+.bar { height: 6px; border-radius: 3px; background: #23262e; overflow: hidden; }
+.bar > div { height: 100%; background: #1a9fff; }
+.bar.unknown > div { background: #67707b; }
+.shade { position: fixed; top: 0; left: 0; width: 1280px; height: 800px; display: flex; align-items: center;
+  justify-content: center; background: #000a; }
+.modal { width: 640px; max-height: 760px; padding: 24px; overflow: auto; background: #171d25; }
+.modal h1 { margin: 0 0 12px; font-size: 22px; overflow-wrap: anywhere; }
+.menu { width: 240px; background: #3d4450; }
+.menuitem { display: block; width: 100%; padding: 8px 12px; border: 0; background: none; color: #fff; font: inherit;
+  text-align: left; }
+.toast { position: fixed; left: 760px; bottom: 16px; width: 320px; padding: 12px; background: #23262e; font-size: 14px; }

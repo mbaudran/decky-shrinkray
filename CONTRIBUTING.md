@@ -24,4 +24,14 @@ These rules protect people's games:
 - Don't request root access.
 - Add tests for anything that touches files.
 
+The interface is in `src/`. To work on it without a Deck:
+
+```sh
+npx pnpm@9 install
+npx pnpm@9 dev        # shows it at http://127.0.0.1:5199 with made-up games
+npx pnpm@9 test
+npx pnpm@9 typecheck
+npx pnpm@9 build
+```
+
 By contributing, you agree to release your work under the [BSD-3-Clause licence](LICENSE).
